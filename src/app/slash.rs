@@ -41,6 +41,7 @@ impl Cmd {
 /// promptpad's commands in the main editor.
 pub(super) const MAIN: &[(&str, &str)] = &[
     ("sessions", "past sessions and their prompts"),
+    ("resume", "reopen a chat you had inside promptpad"),
     ("subagents", "pick a subagent for the agent to use"),
     ("projects", "projects, stacks and skills"),
     ("promptlates", "pick, write or edit promptlates"),
@@ -326,7 +327,8 @@ mod tests {
     }
 }
 
-fn claude_home(agent: &Agent) -> PathBuf {
+/// Claude Code's own folder for this agent: its profile folder when it has its own login.
+pub(super) fn claude_home(agent: &Agent) -> PathBuf {
     match &agent.profile {
         Some(p) => agents::profile_dir(p),
         None => store::home_dir().join(".claude"),

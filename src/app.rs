@@ -32,6 +32,8 @@ pub struct Opts {
     pub agent: Option<String>,
     /// Open the sessions list first (`promptpad sessions`).
     pub sessions: bool,
+    /// Open the list of chats to reopen first (`promptpad --resume`).
+    pub resume: bool,
     pub template: Option<String>,
     pub project: Option<String>,
     pub text: Option<String>,
@@ -85,13 +87,9 @@ fn footer(st: &Status, w: usize, hints: &[(&str, &str)], right: &str) -> [String
 }
 
 fn draw(sc: &Screen) -> io::Result<()> {
-    let (w, h) = term::size();
-    let mut s = String::from("\x1b[?25l");
-    for y in 0..h {
-        let row = sc.rows.get(y).map(|s| s.as_str()).unwrap_or("");
-        s.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", y + 1, fit(row, w.saturating_sub(1))));
-    }
-    if let Some((x, y)) = sc.cursor { s.push_str(&format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1)); }
+    // A new size (or a resize event) clears the whole screen in the same write.
+    let (w, h, clear) = term::frame_size();
+    let s = term::frame(&sc.rows, sc.cursor, w, h, clear);
     let mut o = io::stdout().lock();
     o.write_all(s.as_bytes())?;
     o.flush()
@@ -239,6 +237,7 @@ pub struct App {
     /// This run's session folder name, created when the first prompt is sent.
     session: Option<String>,
     open_sessions_first: bool,
+    open_resume_first: bool,
     menu: slash::Menu,
     ed: Editor,
     status: Option<(String, bool, Instant)>,
@@ -267,7 +266,7 @@ impl App {
         }
         let projects = store::load_projects();
         let text = o.text.clone().unwrap_or_else(store::load_draft);
-        let mut app = App { cfg, db, templates, projects, project: None, stack: None, session: None, open_sessions_first: o.sessions, menu: slash::Menu::default(), ed: Editor::new(&text), status: None, last_save: Instant::now() };
+        let mut app = App { cfg, db, templates, projects, project: None, stack: None, session: None, open_sessions_first: o.sessions, open_resume_first: o.resume, menu: slash::Menu::default(), ed: Editor::new(&text), status: None, last_save: Instant::now() };
         app.project = app.start_project(o.project.as_deref());
         app.stack = app.start_stack();
         if o.project.is_some() && app.project.is_none() {
@@ -280,7 +279,10 @@ impl App {
         term::enter()?;
         // Have Claude's command list ready for the first "/".
         if let Some(a) = self.agent().cloned() { slash::refresh_in_background(&a, Path::new(&self.work_dir(self.project.as_deref()))); }
-        let r = (|| { if self.open_sessions_first { self.open_sessions()?; } self.main_loop() })();
+        let r = (|| {
+            if self.open_resume_first { self.open_resume()?; } else if self.open_sessions_first { self.open_sessions()?; }
+            self.main_loop()
+        })();
         self.save_draft();
         term::leave();
         if r.is_ok() && !self.ed.is_empty() {
@@ -446,6 +448,7 @@ impl App {
     fn main_command(&mut self, name: &str) -> io::Result<bool> {
         match name {
             "sessions" => self.open_sessions()?,
+            "resume" => self.open_resume()?,
             "projects" => self.open_projects()?,
             "promptlates" => self.open_templates()?,
             "agents" => self.open_agents()?,
@@ -843,7 +846,7 @@ impl App {
                 (Some(p), None) => p,
                 _ => short_path(&dir, 40),
             };
-            return self.chat(agent, text, dir, place, proj, stk);
+            return self.chat(agent, text, &raw, dir, place, proj, stk);
         }
         let note = format!("promptpad → {} ({mode}) in {dir}", agent.label);
         let ok = self.external(&note, mode == "headless", || agents::run(&agent, &text, &mode, Path::new(&dir)).map(|_| ()))?;
@@ -1480,6 +1483,11 @@ SESSIONS
   Every prompt you send is saved as a Markdown file in a session folder
   (sessions/session-YYYY-MM-DD). Ctrl+R or promptpad sessions lists them:
   open one, load any prompt back, or continue the session.
+
+RESUMING A CHAT
+  Closed promptpad in the middle of a chat? promptpad --resume (or /resume
+  in the editor) lists your recent chats inside promptpad, newest first.
+  Pick one to see the conversation again and carry on where you left off.
 
 SLASH COMMANDS
   Type / at the start of an empty prompt for promptpad's commands and the

@@ -35,6 +35,7 @@ promptpad --agent codex         pick an agent up front
 promptpad --project my-app      start in a saved project
 promptpad projects [add [folder] [name]]
 promptpad sessions                pick a past session and prompt
+promptpad --resume              reopen a chat you had inside promptpad
 promptpad agents | promptlates | where
 promptpad update [--check]
 promptpad changelog
@@ -72,7 +73,7 @@ Claude Code and Codex show tool calls and keep the conversation; other agents wi
 
 ### Slash commands
 
-Type `/` at the start of an empty prompt for a menu of commands, each marked with who runs it: `✦ promptpad` (`/sessions`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts (`~/.codex/prompts`) show as `/prompts:name`, and promptpad fills them in for you. An agent's command is sent as a command, without your promptlate around it. A `/skill` or `/command` in your prompt is highlighted, with a card under it saying "used: /name" and whether it's a skill or a command.
+Type `/` at the start of an empty prompt for a menu of commands, each marked with who runs it: `✦ promptpad` (`/sessions`, `/resume`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts (`~/.codex/prompts`) show as `/prompts:name`, and promptpad fills them in for you. An agent's command is sent as a command, without your promptlate around it. A `/skill` or `/command` in your prompt is highlighted, with a card under it saying "used: /name" and whether it's a skill or a command.
 
 ### Promptlates, stacks and sessions
 
@@ -81,6 +82,8 @@ Type `/` at the start of an empty prompt for a menu of commands, each marked wit
 **Stacks** are the parts of a project that live in their own folders, like an API, a UI and a service. Add them in Ctrl+P, Stacks tab. Picking a stack starts the agent in its folder and switches to its promptlate.
 
 **Sessions.** Every prompt you send is saved as a Markdown file in `~/.promptpad/sessions/session-YYYY-MM-DD`, one folder per promptpad run. `promptpad sessions` or Ctrl+R lists them: load any prompt back, or continue a session.
+
+**Resuming a chat.** Closed promptpad in the middle of a chat with an agent? `promptpad --resume` (or `-r`, or `/resume` in the editor) lists your recent chats inside promptpad, newest first. Pick one and the conversation shows again; your next message carries it on, and the agent remembers everything before it. For Claude Code the earlier messages and tool calls are shown; for Codex the agent remembers them but promptpad can't show them. The list is kept in `~/.promptpad/chats.json`.
 
 Promptlates, agents, projects, sessions and your draft live in `~/.promptpad`.
 

@@ -29,8 +29,53 @@ pub fn strip(s: &str) -> String {
     out
 }
 
-/// Visible width (one column per char).
-pub fn vlen(s: &str) -> usize { strip(s).chars().count() }
+/// Wide (two-column) code points: East Asian Wide/Fullwidth and emoji shown as
+/// emoji by default. Sorted, inclusive.
+const WIDE: &[(u32, u32)] = &[
+    (0x1100, 0x115F), (0x231A, 0x231B), (0x2329, 0x232A), (0x23E9, 0x23EC), (0x23F0, 0x23F0),
+    (0x23F3, 0x23F3), (0x25FD, 0x25FE), (0x2614, 0x2615), (0x2648, 0x2653), (0x267F, 0x267F),
+    (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE), (0x26C4, 0x26C5),
+    (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA), (0x26F2, 0x26F3), (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA), (0x26FD, 0x26FD), (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728),
+    (0x274C, 0x274C), (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797),
+    (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
+    (0x2E80, 0x303E), (0x3041, 0x33FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xA000, 0xA4CF),
+    (0xA960, 0xA97F), (0xAC00, 0xD7A3), (0xF900, 0xFAFF), (0xFE10, 0xFE19), (0xFE30, 0xFE6F),
+    (0xFF00, 0xFF60), (0xFFE0, 0xFFE6), (0x16FE0, 0x16FE4), (0x17000, 0x18AFF), (0x1B000, 0x1B2FF),
+    (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F200, 0x1F202),
+    (0x1F210, 0x1F23B), (0x1F240, 0x1F248), (0x1F250, 0x1F251), (0x1F260, 0x1F265), (0x1F300, 0x1F320),
+    (0x1F32D, 0x1F335), (0x1F337, 0x1F37C), (0x1F37E, 0x1F393), (0x1F3A0, 0x1F3CA), (0x1F3CF, 0x1F3D3),
+    (0x1F3E0, 0x1F3F0), (0x1F3F4, 0x1F3F4), (0x1F3F8, 0x1F3FA), (0x1F400, 0x1F43E), (0x1F440, 0x1F440),
+    (0x1F442, 0x1F4FC), (0x1F4FF, 0x1F53D), (0x1F54B, 0x1F54E), (0x1F550, 0x1F567), (0x1F57A, 0x1F57A),
+    (0x1F595, 0x1F596), (0x1F5A4, 0x1F5A4), (0x1F5FB, 0x1F64F), (0x1F680, 0x1F6C5), (0x1F6CC, 0x1F6CC),
+    (0x1F6D0, 0x1F6D2), (0x1F6D5, 0x1F6D7), (0x1F6DC, 0x1F6DF), (0x1F6EB, 0x1F6EC), (0x1F6F4, 0x1F6FC),
+    (0x1F7E0, 0x1F7EB), (0x1F7F0, 0x1F7F0), (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FAFF), (0x20000, 0x2FFFD), (0x30000, 0x3FFFD),
+];
+
+/// Code points that take no column of their own: combining marks, joiners,
+/// variation selectors, skin-tone modifiers. Sorted, inclusive.
+const ZERO: &[(u32, u32)] = &[
+    (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x0610, 0x061A), (0x064B, 0x065F),
+    (0x0E31, 0x0E31), (0x0E34, 0x0E3A), (0x0E47, 0x0E4E), (0x1AB0, 0x1AFF), (0x1DC0, 0x1DFF),
+    (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x2064), (0x20D0, 0x20FF), (0xFE00, 0xFE0F),
+    (0xFE20, 0xFE2F), (0xFEFF, 0xFEFF), (0x1F3FB, 0x1F3FF), (0xE0000, 0xE007F), (0xE0100, 0xE01EF),
+];
+
+fn in_table(t: &[(u32, u32)], c: u32) -> bool {
+    t.binary_search_by(|&(a, z)| if z < c { std::cmp::Ordering::Less } else if a > c { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok()
+}
+
+/// Columns a character takes in the terminal: 0, 1 or 2. Control characters
+/// count as one: the screen writer shows them as a space.
+pub fn cw(c: char) -> usize {
+    let u = c as u32;
+    if u < 0x300 { return 1; }
+    if in_table(ZERO, u) { 0 } else if in_table(WIDE, u) { 2 } else { 1 }
+}
+
+/// Visible width in terminal columns (escape sequences take none).
+pub fn vlen(s: &str) -> usize { strip(s).chars().map(cw).sum() }
 
 /// Pad or truncate a possibly colored string to exactly `w` visible columns.
 pub fn fit(s: &str, w: usize) -> String {
@@ -50,11 +95,14 @@ pub fn fit(s: &str, w: usize) -> String {
             }
             continue;
         }
-        if count >= w - 1 { break; }
+        // Leave one column for the "…".
+        if count + cw(c) > w - 1 { break; }
         res.push(c);
-        count += 1;
+        count += cw(c);
     }
     res.push_str("\x1b[0m…");
+    // A wide character that didn't fit leaves a gap: pad it.
+    res.push_str(&" ".repeat(w - 1 - count));
     res
 }
 
@@ -63,9 +111,16 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for line in text.split('\n') {
-        let chars: Vec<char> = line.chars().collect();
-        if chars.is_empty() { out.push(String::new()); continue; }
-        for chunk in chars.chunks(width) { out.push(chunk.iter().collect()); }
+        if line.is_empty() { out.push(String::new()); continue; }
+        let mut cur = String::new();
+        let mut n = 0;
+        for c in line.chars() {
+            let k = cw(c);
+            if n + k > width && n > 0 { out.push(std::mem::take(&mut cur)); n = 0; }
+            cur.push(c);
+            n += k;
+        }
+        if !cur.is_empty() { out.push(cur); }
     }
     out
 }
@@ -196,6 +251,29 @@ mod tests {
     fn fit_pads_and_truncates() {
         assert_eq!(fit("ab", 4), "ab  ");
         assert_eq!(vlen(&fit(&red("abcdef"), 4)), 4);
+    }
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(vlen("abc"), 3);
+        assert_eq!(vlen("日本"), 4);
+        assert_eq!(vlen("✅ done 🚀"), 10);
+        assert_eq!(vlen("e\u{301}"), 1, "combining accent");
+        assert_eq!(vlen("─│…●◆›↑✓⏺"), 9, "the UI's own symbols stay narrow");
+        // Cut in the middle of a wide character: padded, never wider.
+        for w in 1..12 {
+            assert_eq!(vlen(&fit("日本語のテキスト", w)), w, "w={w}");
+            assert_eq!(vlen(&fit("ab🚀🚀🚀🚀", w)), w, "w={w}");
+        }
+        assert_eq!(vlen(&join_lr("日本語", "右", 20, '─')), 20);
+    }
+    #[test]
+    fn wrap_plain_measures_columns() {
+        assert_eq!(wrap_plain("abcdef", 4), ["abcd", "ef"]);
+        assert_eq!(wrap_plain("a\n\nb", 4), ["a", "", "b"]);
+        let l = wrap_plain("日本語のテキストです", 5);
+        assert!(l.iter().all(|x| vlen(x) <= 5), "{l:?}");
+        assert_eq!(l.concat(), "日本語のテキストです");
+        assert_eq!(wrap_plain("日本", 1), ["日", "本"], "a wide char in a 1-column wrap still moves on");
     }
     #[test]
     fn slug_works() {

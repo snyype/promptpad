@@ -191,6 +191,53 @@ impl App {
         }
     }
 
+    /// Chats run inside promptpad, newest first. Picking one reopens it.
+    pub(super) fn open_resume(&mut self) -> io::Result<()> {
+        let mut st = LS::default();
+        loop {
+            let chats = store::load_chats();
+            let label = |id: &str| self.db.agents.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_else(|| id.to_string());
+            let items: Vec<Item> = chats.iter().map(|c| {
+                let title = if c.title.is_empty() { "(untitled)".to_string() } else { c.title.clone() };
+                Item::new(title, gray(&format!("{:<9} {}  {}", store::ago(c.updated), label(&c.agent), c.place)))
+            }).collect();
+            let previews: Vec<String> = chats.iter().map(|c| {
+                let missing = if is_dir(&c.dir) { "" } else { "  (missing)" };
+                let msgs = if c.messages == 1 { "1 message".to_string() } else { format!("{} messages", c.messages) };
+                format!("{}\n\nAgent:    {}\nFolder:   {}{missing}\nWhere:    {}\nSent:     {msgs}\nStarted:  {}\nLast:     {}",
+                    c.title, label(&c.agent), c.dir, c.place, store::ago(c.created), store::ago(c.updated))
+            }).collect();
+            let spec = ListSpec {
+                title: "Resume a chat".into(),
+                subtitle: Some("Chats you had with an agent inside promptpad. Pick one to see the conversation again and carry on: nothing is sent until you write a message.".into()),
+                items, previews: Some(previews), preview_title: "chat",
+                hints: &[("Enter", "reopen"), ("Esc", "to the editor")],
+                empty: "No chats yet. Send a prompt in \"inside promptpad\" mode and it shows up here.",
+            };
+            match self.list(&spec, &mut st)? {
+                LE::Cancel => return Ok(()),
+                LE::Select(i) => {
+                    let rec = chats[i].clone();
+                    let Some(agent) = self.db.agents.iter().find(|a| a.id == rec.agent).cloned() else {
+                        self.set_status(format!("The agent \"{}\" isn't set up in promptpad anymore, so this chat can't be reopened.", rec.agent), true);
+                        continue;
+                    };
+                    if !is_dir(&rec.dir) {
+                        self.set_status(format!("The chat's folder doesn't exist anymore: {}", rec.dir), true);
+                        continue;
+                    }
+                    // Back in the project and stack the chat ran in, when they still exist.
+                    let proj = rec.project.clone().filter(|p| self.projects.iter().any(|x| &x.id == p));
+                    let stk = rec.stack.clone().filter(|s| self.project_by(proj.as_deref()).and_then(|p| p.stack(Some(s))).is_some());
+                    self.set_project(proj);
+                    self.set_stack(stk);
+                    return self.resume_chat(agent, rec);
+                }
+                LE::Key(_) => {}
+            }
+        }
+    }
+
     /// The prompts of one session. Returns true when one was picked.
     fn session_prompts(&mut self, name: &str) -> io::Result<bool> {
         let ps = sessions::prompts(name);

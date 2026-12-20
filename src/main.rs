@@ -30,6 +30,7 @@ Usage
   promptpad agents                 list your agents
   promptpad promptlates            list your promptlates
   promptpad sessions               pick a past session and prompt (every prompt you send is saved)
+  promptpad --resume               reopen a chat you had inside promptpad (also -r)
   promptpad where                  show where promptpad keeps its files
   promptpad update [--check]       update promptpad to the latest release
   promptpad changelog              show where to read what changed
@@ -38,9 +39,22 @@ pp is a short name for promptpad: every command above also works as pp.
 
 Inside: Enter = new line, Ctrl+S = send, Ctrl+P projects, stacks and skills, Ctrl+T promptlates, Ctrl+R sessions, Ctrl+G agents, Ctrl+O settings, F1 help.";
 
-fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut opts = app::Opts { agent: None, sessions: false, template: None, project: None, text: None };
+/// What the command line asks for.
+enum Cli {
+    Help,
+    Version,
+    Update { check: bool },
+    Bad(String),
+    /// A command that prints and exits, with its arguments.
+    Cmd(String, Vec<String>),
+    /// Open promptpad, maybe with a file's text.
+    Open(app::Opts, Option<String>),
+}
+
+/// `tty`: whether promptpad can open its screens. Without one, the commands
+/// that open a list print it instead.
+fn parse_args(argv: &[String], tty: bool) -> Cli {
+    let mut opts = app::Opts { agent: None, sessions: false, resume: false, template: None, project: None, text: None };
     let mut file: Option<String> = None;
     let mut cmd: Option<(String, Vec<String>)> = None;
     let mut i = 0;
@@ -48,34 +62,47 @@ fn main() -> ExitCode {
         let a = argv[i].as_str();
         let mut val = || { i += 1; argv.get(i).cloned() };
         match a {
-            "-h" | "--help" => { println!("{HELP}"); return ExitCode::SUCCESS; }
-            "-v" | "--version" => { println!("{}", env!("CARGO_PKG_VERSION")); return ExitCode::SUCCESS; }
+            "-h" | "--help" => return Cli::Help,
+            "-v" | "--version" => return Cli::Version,
             "-a" | "--agent" => opts.agent = val(),
             "-t" | "--promptlate" | "--template" => opts.template = val(),
             "-p" | "--project" => opts.project = val(),
             "agents" | "where" | "changelog" => cmd = Some((a.to_string(), vec![])),
             "promptlates" | "templates" => cmd = Some(("promptlates".to_string(), vec![])),
-            "sessions" => {
-                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() { opts.sessions = true; } else { cmd = Some((a.to_string(), vec![])); }
-            }
-            "update" => {
-                update::cleanup_old();
-                let check = argv[i + 1..].iter().any(|x| x == "--check");
-                return match update::run(check) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(e) => { eprintln!("promptpad update: {e}"); ExitCode::FAILURE }
-                };
-            }
+            "sessions" => if tty { opts.sessions = true; } else { cmd = Some((a.to_string(), vec![])); },
+            "-r" | "--resume" => if tty { opts.resume = true; } else { cmd = Some(("resume".to_string(), vec![])); },
+            "update" => return Cli::Update { check: argv[i + 1..].iter().any(|x| x == "--check") },
             "projects" => { cmd = Some((a.to_string(), argv[i + 1..].to_vec())); break; }
             _ if !a.starts_with('-') => file = Some(a.to_string()),
-            _ => { eprintln!("Unknown option: {a}\n\n{HELP}"); return ExitCode::FAILURE; }
+            _ => return Cli::Bad(a.to_string()),
         }
         i += 1;
     }
+    match cmd {
+        Some((c, rest)) => Cli::Cmd(c, rest),
+        None => Cli::Open(opts, file),
+    }
+}
 
-    if let Some((c, rest)) = cmd { return subcommand(&c, &rest); }
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let (mut opts, file) = match parse_args(&argv, tty) {
+        Cli::Help => { println!("{HELP}"); return ExitCode::SUCCESS; }
+        Cli::Version => { println!("{}", env!("CARGO_PKG_VERSION")); return ExitCode::SUCCESS; }
+        Cli::Update { check } => {
+            update::cleanup_old();
+            return match update::run(check) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => { eprintln!("promptpad update: {e}"); ExitCode::FAILURE }
+            };
+        }
+        Cli::Bad(a) => { eprintln!("Unknown option: {a}\n\n{HELP}"); return ExitCode::FAILURE; }
+        Cli::Cmd(c, rest) => return subcommand(&c, &rest),
+        Cli::Open(o, f) => (o, f),
+    };
 
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    if !tty {
         eprintln!("promptpad needs an interactive terminal.");
         return ExitCode::FAILURE;
     }
@@ -143,6 +170,17 @@ fn subcommand(c: &str, rest: &[String]) -> ExitCode {
             }
             println!("\n{}", store::paths().sessions.display());
         }
+        "resume" => {
+            let chats = store::load_chats();
+            if chats.is_empty() { println!("No chats to resume yet. Chats you have with an agent inside promptpad are listed here."); }
+            let db = store::load_agents().unwrap_or_else(agents::default_db);
+            for c in &chats {
+                let agent = db.agents.iter().find(|a| a.id == c.agent).map(|a| a.label.as_str()).unwrap_or(&c.agent);
+                let title: String = if c.title.chars().count() > 50 { format!("{}…", c.title.chars().take(49).collect::<String>()) } else { c.title.clone() };
+                println!("{title:<50}  {agent:<16}  {:<10}  {}", store::ago(c.updated), c.dir);
+            }
+            if !chats.is_empty() { println!("\nRun promptpad --resume in a terminal to reopen one."); }
+        }
         "promptlates" => {
             for t in store::list_templates() {
                 let on = if cfg.active_template.as_deref() == Some(t.name.as_str()) { "●" } else { " " };
@@ -200,4 +238,28 @@ fn subcommand(c: &str, rest: &[String]) -> ExitCode {
         _ => unreachable!(),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect() }
+
+    #[test]
+    fn resume_flag() {
+        for a in ["--resume", "-r", "--agent claude --resume"] {
+            match parse_args(&args(a), true) {
+                Cli::Open(o, None) => assert!(o.resume && !o.sessions, "{a}"),
+                _ => panic!("{a} should open promptpad"),
+            }
+            assert!(matches!(parse_args(&args(a), false), Cli::Cmd(c, _) if c == "resume"), "{a} without a terminal lists the chats");
+        }
+        assert!(matches!(parse_args(&args(""), true), Cli::Open(o, None) if !o.resume));
+        assert!(matches!(parse_args(&args("notes.md"), true), Cli::Open(_, Some(f)) if f == "notes.md"));
+        assert!(matches!(parse_args(&args("--nope"), true), Cli::Bad(a) if a == "--nope"));
+        assert!(matches!(parse_args(&args("sessions"), true), Cli::Open(o, _) if o.sessions));
+        assert!(matches!(parse_args(&args("update --check"), true), Cli::Update { check: true }));
+        assert!(matches!(parse_args(&args("projects add . web"), true), Cli::Cmd(c, r) if c == "projects" && r == ["add", ".", "web"]));
+    }
 }

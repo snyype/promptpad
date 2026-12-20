@@ -22,6 +22,8 @@ pub struct Paths {
     pub history: PathBuf,
     pub last_prompt: PathBuf,
     pub projects: PathBuf,
+    /// Chats run inside promptpad, so `promptpad --resume` can reopen them.
+    pub chats: PathBuf,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -44,6 +46,7 @@ pub fn paths() -> &'static Paths {
             history: root.join("history.jsonl"),
             last_prompt: root.join("last-prompt.md"),
             projects: root.join("projects.json"),
+            chats: root.join("chats.json"),
             root,
         }
     })
@@ -155,6 +158,44 @@ pub struct HistoryEntry {
     #[serde(default)]
     pub text: String,
 }
+
+/// A chat run inside promptpad: enough to reopen it with `promptpad --resume`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRecord {
+    /// Which of the user's agents ran it, by id.
+    pub agent: String,
+    /// The agent's own conversation id (what `claude --resume` takes).
+    pub session: String,
+    /// The folder the agent ran in.
+    pub dir: String,
+    /// Where it ran, as shown on the chat screen: "project › stack" or a short path.
+    #[serde(default)]
+    pub place: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+    /// The first line of the first prompt.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub updated: u64,
+    /// Messages sent in it.
+    #[serde(default)]
+    pub messages: usize,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct ChatsFile {
+    #[serde(default)]
+    chats: Vec<ChatRecord>,
+}
+
+/// How many chats `promptpad --resume` remembers.
+pub const MAX_CHATS: usize = 100;
 
 #[derive(Clone, Debug)]
 pub struct Template {
@@ -372,6 +413,30 @@ pub fn delete_template(name: &str) {
     let _ = fs::remove_file(paths().templates.join(format!("{name}.md")));
 }
 
+/// Chats run inside promptpad, newest first.
+pub fn load_chats() -> Vec<ChatRecord> { read_json::<ChatsFile>(&paths().chats).map(|f| f.chats).unwrap_or_default() }
+
+/// Save or update a chat and move it to the top. `replaces` is the session id
+/// it had before, when the agent gave the conversation a new one.
+pub fn remember_chat(rec: &ChatRecord, replaces: Option<&str>) {
+    let mut list = load_chats();
+    add_chat(&mut list, rec.clone(), replaces);
+    write_json(&paths().chats, &ChatsFile { chats: list });
+}
+
+fn add_chat(list: &mut Vec<ChatRecord>, rec: ChatRecord, replaces: Option<&str>) {
+    list.retain(|c| !(c.agent == rec.agent && (c.session == rec.session || Some(c.session.as_str()) == replaces)));
+    list.insert(0, rec);
+    list.sort_by(|a, b| b.updated.cmp(&a.updated));
+    list.truncate(MAX_CHATS);
+}
+
+/// A chat's title: the first line of its first prompt that has words in it.
+pub fn chat_title(prompt: &str) -> String {
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>()) } else { line.to_string() }
+}
+
 pub fn load_draft() -> String { read_text(&paths().draft).unwrap_or_default() }
 pub fn save_draft(text: &str) { let _ = fs::write(&paths().draft, text); }
 
@@ -492,5 +557,51 @@ mod tests {
         assert_eq!(c.active_template, None);
         let d: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(d.active_template.as_deref(), Some("think-first"));
+    }
+
+    fn rec(agent: &str, session: &str, updated: u64) -> ChatRecord {
+        ChatRecord { agent: agent.into(), session: session.into(), dir: "C:\\work".into(), title: format!("chat {session}"), created: updated, updated, messages: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn chat_records() {
+        let mut list = vec![];
+        add_chat(&mut list, rec("claude", "a", 1), None);
+        add_chat(&mut list, rec("claude", "b", 2), None);
+        add_chat(&mut list, rec("codex", "a", 3), None);
+        let order = |l: &[ChatRecord]| l.iter().map(|c| format!("{}:{}", c.agent, c.session)).collect::<Vec<_>>();
+        assert_eq!(order(&list), ["codex:a", "claude:b", "claude:a"], "newest first");
+
+        // Sending again updates the record and moves it to the top.
+        let mut again = rec("claude", "a", 4);
+        again.messages = 3;
+        add_chat(&mut list, again, None);
+        assert_eq!(order(&list), ["claude:a", "codex:a", "claude:b"]);
+        assert_eq!(list[0].messages, 3);
+        assert_eq!(list.len(), 3, "no duplicate");
+
+        // A new session id for the same conversation replaces the old record.
+        add_chat(&mut list, rec("claude", "a2", 5), Some("a"));
+        assert_eq!(order(&list), ["claude:a2", "codex:a", "claude:b"]);
+
+        // At most MAX_CHATS are kept, dropping the oldest.
+        for i in 0..MAX_CHATS + 10 { add_chat(&mut list, rec("claude", &format!("x{i}"), 10 + i as u64), None); }
+        assert_eq!(list.len(), MAX_CHATS);
+        assert_eq!(list[0].session, format!("x{}", MAX_CHATS + 9));
+        assert!(!list.iter().any(|c| c.session == "a2"));
+
+        // The file format round-trips.
+        let s = serde_json::to_string(&ChatsFile { chats: list[..2].to_vec() }).unwrap();
+        assert!(s.contains("\"updated\""));
+        let back: ChatsFile = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.chats, list[..2].to_vec());
+    }
+
+    #[test]
+    fn chat_titles() {
+        assert_eq!(chat_title("\n  Fix the login bug  \nmore"), "Fix the login bug");
+        let long = "x".repeat(120);
+        assert_eq!(chat_title(&long).chars().count(), 80);
+        assert_eq!(chat_title(""), "");
     }
 }

@@ -73,9 +73,14 @@ struct Chat {
     pick: Pick,
     /// The subagents panel on the right (F2 hides it).
     panel: bool,
+    /// This chat as `promptpad --resume` lists it. Saved once the agent names the
+    /// conversation; None keeps it off the list.
+    rec: Option<store::ChatRecord>,
 }
 
 const MAX_YOU_LINES: usize = 8;
+/// Prompts shown when reopening a saved conversation.
+const MAX_REPLAYED: usize = 50;
 const RETRY: &str = "You have permission now. Retry what was blocked, then carry on.";
 
 impl Chat {
@@ -98,6 +103,52 @@ impl Chat {
             Err(e) => self.entries.push(Entry::Error(e.to_string())),
         }
         self.sent += 1;
+        if let Some(r) = self.rec.as_mut() {
+            if r.title.is_empty() { r.title = store::chat_title(&text); }
+            r.messages += 1;
+            r.updated = store::now_ms();
+            if !r.session.is_empty() { store::remember_chat(r, None); }
+        }
+    }
+
+    /// The agent named the conversation: remember it for `promptpad --resume`.
+    fn named(&mut self, id: String) {
+        self.session = Some(id.clone());
+        let Some(r) = self.rec.as_mut() else { return };
+        if r.session == id { return; }
+        let replaces = std::mem::replace(&mut r.session, id);
+        let replaces = Some(replaces).filter(|s| !s.is_empty());
+        r.updated = store::now_ms();
+        store::remember_chat(r, replaces.as_deref());
+    }
+
+    /// Show a conversation Claude Code saved, as if it had just happened.
+    fn replay_claude(&mut self, saved: &str) {
+        let mut past: Vec<session::Past> = saved.lines().flat_map(session::parse_claude_saved).collect();
+        // A very long conversation shows its end.
+        let mut you = 0;
+        if let Some(cut) = past.iter().rposition(|p| { you += matches!(p, session::Past::You(_)) as usize; you > MAX_REPLAYED }) {
+            past.drain(..=cut);
+            self.entries.push(Entry::Note(format!("── earlier messages are not shown: only the last {MAX_REPLAYED} prompts are ──")));
+        }
+        for p in past {
+            match p {
+                session::Past::You(t) => { self.close_live(); self.entries.push(Entry::You(t)); }
+                session::Past::Summary => { self.close_live(); self.entries.push(Entry::Note("── Claude summarized the conversation above this point ──".into())); }
+                session::Past::Ev(e) => self.apply(e),
+            }
+        }
+        self.close_live();
+        self.thinking = false;
+        for e in &mut self.entries {
+            if let Entry::Tool(t) = e {
+                if matches!(t.state, ToolState::Running) {
+                    t.finish(if t.output.trim().is_empty() { ToolState::Stopped } else { ToolState::Ok(String::new()) });
+                }
+                // How long they took isn't known.
+                t.took = None;
+            }
+        }
     }
 
     /// The agent has ended: nothing it started is still running.
@@ -151,7 +202,7 @@ impl Chat {
 
     fn apply(&mut self, ev: Ev) {
         match ev {
-            Ev::Session(id) => self.session = Some(id),
+            Ev::Session(id) => self.named(id),
             Ev::Ask(a) => {
                 if let Some(t) = self.tool_mut(&a.tool_use_id) { t.now = "waiting for you".into(); }
                 self.asks.push(a);
@@ -855,6 +906,11 @@ impl App {
                 if c.running() { c.say("Still working. Esc stops it first.", true); return Ok(false); }
                 c.session = None;
                 c.blocked = false;
+                // The next message starts a chat of its own in promptpad --resume.
+                if let Some(r) = c.rec.as_mut() {
+                    let now = store::now_ms();
+                    *r = store::ChatRecord { session: String::new(), title: String::new(), created: now, updated: now, messages: 0, ..r.clone() };
+                }
                 c.entries.push(Entry::Note("── fresh conversation: the agent won't remember anything above ──".into()));
                 c.scroll_up = 0;
             }
@@ -896,17 +952,52 @@ impl App {
         Ok(false)
     }
 
-    /// Run `agent` inside pp with `first` as the opening message.
-    pub(super) fn chat(&mut self, agent: Agent, first: String, dir: String, place: String, proj: Option<String>, stk: Option<String>) -> io::Result<()> {
-        let mut c = Chat {
+    fn new_chat(&self, agent: Agent, dir: String, place: String, rec: store::ChatRecord) -> Chat {
+        Chat {
             access: Access::parse(&self.cfg.access),
             agent, dir, place,
             session: None, run: None, eof: false, got_done: false, thinking: false, blocked: false,
             turn_start: Instant::now(), entries: vec![], stderr: vec![], ed: Editor::new(""),
             scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, follow: false, panel: true, asks: vec![], pick: Pick::default(),
+            rec: Some(rec),
+        }
+    }
+
+    /// Run `agent` inside pp with `first` as the opening message. `title` is
+    /// what promptpad --resume lists it as: the prompt as the user wrote it.
+    pub(super) fn chat(&mut self, agent: Agent, first: String, title: &str, dir: String, place: String, proj: Option<String>, stk: Option<String>) -> io::Result<()> {
+        let now = store::now_ms();
+        let rec = store::ChatRecord {
+            agent: agent.id.clone(), session: String::new(), dir: dir.clone(), place: place.clone(), project: proj.clone(), stack: stk.clone(),
+            title: store::chat_title(title), created: now, updated: now, messages: 0,
         };
-        term::mouse(true);
+        let mut c = self.new_chat(agent, dir, place, rec);
         c.send(first);
+        self.run_chat(c, proj, stk)
+    }
+
+    /// Reopen a chat from promptpad --resume: the earlier conversation shows in
+    /// the transcript and nothing is sent until the user writes a message.
+    pub(super) fn resume_chat(&mut self, agent: Agent, rec: store::ChatRecord) -> io::Result<()> {
+        let (proj, stk) = (rec.project.clone(), rec.stack.clone());
+        let place = if rec.place.is_empty() { short_path(&rec.dir, 40) } else { rec.place.clone() };
+        let mut c = self.new_chat(agent, rec.dir.clone(), place, rec.clone());
+        c.session = Some(rec.session.clone());
+        let saved = match session::flavor(&c.agent) {
+            session::Flavor::Claude => session::find_claude_transcript(&slash::claude_home(&c.agent), &rec.session).and_then(|p| std::fs::read_to_string(p).ok()),
+            _ => None,
+        };
+        match saved {
+            Some(s) => c.replay_claude(&s),
+            None => c.entries.push(Entry::Note(format!("The earlier messages of this conversation can't be shown here, but {} remembers them.", c.agent.label))),
+        }
+        let when = store::ago(rec.updated);
+        c.entries.push(Entry::Note(format!("── reopened \"{}\" (last message {when}). Write below and Ctrl+S carries on the conversation ──", rec.title)));
+        self.run_chat(c, proj, stk)
+    }
+
+    fn run_chat(&mut self, mut c: Chat, proj: Option<String>, stk: Option<String>) -> io::Result<()> {
+        term::mouse(true);
         'chat: loop {
             c.pump();
             let sc = c.render();
@@ -1022,7 +1113,8 @@ impl App {
         }
         term::mouse(false);
         let turns = c.sent;
-        self.set_status(format!("Back from {} ({turns} message{}). Ctrl+R shows history.", c.agent.label, if turns == 1 { "" } else { "s" }), false);
+        let again = if c.rec.as_ref().is_some_and(|r| !r.session.is_empty()) { " /resume reopens this chat." } else { " Ctrl+R shows history." };
+        self.set_status(format!("Back from {} ({turns} message{}).{again}", c.agent.label, if turns == 1 { "" } else { "s" }), false);
         Ok(())
     }
 }
@@ -1047,7 +1139,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, follow: false, panel: true, asks: vec![], pick: Pick::default(),
+            menu: slash::Menu::default(), sel: None, follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
         }
     }
 
@@ -1088,6 +1180,62 @@ mod tests {
         for e in &c.entries { if let Entry::Tool(t) = e { println!("{} {} -> {}", if t.parent.is_some() { "  child" } else { "tool" }, t.label, state_of(&c, &t.id)); } }
         println!("notes: {}", c.entries.iter().filter(|e| matches!(e, Entry::Note(_))).count());
         if std::env::var("PP_TEST_SIZE").is_ok() { for r in c.render().rows { println!("|{}", strip(&r)); } }
+    }
+
+    /// PP_SAVED=~/.claude/projects/<folder>/<id>.jsonl cargo test saved_replay -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn saved_replay() {
+        let Ok(f) = std::env::var("PP_SAVED") else { return };
+        let mut c = chat();
+        c.replay_claude(&std::fs::read_to_string(f).unwrap());
+        for e in &c.entries {
+            let line = match e {
+                Entry::You(t) => format!("YOU   {}", t.lines().next().unwrap_or("")),
+                Entry::Reply { text, .. } => format!("REPLY {}", text.lines().next().unwrap_or("")),
+                Entry::Tool(t) => format!("TOOL  {} -> {}", t.label, state_of(&c, &t.id)),
+                Entry::Note(n) => format!("NOTE  {n}"),
+                Entry::Error(e) => format!("ERROR {e}"),
+            };
+            println!("{}", line.chars().take(140).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn reopened_conversation_shows_earlier_messages() {
+        let mut c = chat();
+        c.replay_claude(session::SAVED_SAMPLE);
+        let shown: Vec<String> = c.entries.iter().map(|e| match e {
+            Entry::You(t) => format!("you: {t}"),
+            Entry::Reply { text, live } => format!("reply{}: {text}", if *live { " (live)" } else { "" }),
+            Entry::Tool(t) => format!("tool {} -> {}", t.label, state_of(&c, &t.id)),
+            Entry::Note(n) => format!("note: {n}"),
+            Entry::Error(e) => format!("error: {e}"),
+        }).collect();
+        assert_eq!(shown, [
+            "you: Fix the login bug\nin auth.rs",
+            "reply: Looking at auth.rs first.",
+            "tool $ cargo test -> ok: test result: ok",
+            "reply: Fixed it.",
+            "you: /review auth.rs",
+            "you: now check the docs",
+            "tool Subagent Explore: Read the docs -> ok: done",
+        ], "{shown:#?}");
+        assert!(!c.running() && !c.thinking);
+
+        // A call that never got its result is shown stopped, not running.
+        let mut c = chat();
+        c.replay_claude(r#"{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"sleep 100"}}]}}"#);
+        assert_eq!(state_of(&c, "t9"), "stopped");
+
+        // A long conversation shows only its last prompts.
+        let mut c = chat();
+        let many: String = (0..MAX_REPLAYED + 5).map(|i| format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"prompt {i}\"}}}}\n")).collect();
+        c.replay_claude(&many);
+        let you = c.entries.iter().filter(|e| matches!(e, Entry::You(_))).count();
+        assert_eq!(you, MAX_REPLAYED);
+        assert!(matches!(&c.entries[0], Entry::Note(n) if n.contains("not shown")));
+        assert!(matches!(&c.entries[1], Entry::You(t) if t == "prompt 5"));
     }
 
     #[test]

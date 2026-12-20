@@ -136,11 +136,29 @@ pub fn coalesce(evs: Vec<Key>) -> Vec<Key> {
 pub fn read_keys(timeout: Duration) -> io::Result<Vec<Key>> {
     if !event::poll(timeout)? { return Ok(vec![]); }
     let mut evs = Vec::new();
+    let mut resizing = false;
     loop {
-        if let Some(k) = map(event::read()?) { evs.push(k); }
-        if evs.len() > 500_000 || !event::poll(Duration::from_millis(3))? { break; }
+        let ev = event::read()?;
+        if matches!(ev, Event::Resize(..)) {
+            // The next frame starts from a cleared screen.
+            crate::term::resized();
+            resizing = true;
+        }
+        if let Some(k) = map(ev) { evs.push(k); }
+        // Dragging a window edge sends a stream of resizes: wait for it to
+        // settle a little, so one frame is drawn at the final size.
+        let wait = Duration::from_millis(if resizing { 40 } else { 3 });
+        if evs.len() > 500_000 || !event::poll(wait)? { break; }
     }
-    Ok(coalesce(evs))
+    Ok(coalesce(one_redraw(evs)))
+}
+
+/// Many resizes in one batch need one redraw, after the keys.
+fn one_redraw(evs: Vec<Key>) -> Vec<Key> {
+    let n = evs.len();
+    let mut out: Vec<Key> = evs.into_iter().filter(|k| k.k != K::Redraw).collect();
+    if out.len() < n { out.push(Key::new(K::Redraw)); }
+    out
 }
 
 #[cfg(test)]
@@ -173,6 +191,14 @@ mod tests {
         assert!(k.is_clear_all());
         let k = map_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)).unwrap();
         assert!(!k.is_clear_all());
+    }
+    #[test]
+    fn resizes_collapse_to_one_redraw() {
+        let r = || Key::new(K::Redraw);
+        let out = one_redraw(vec![r(), ch('a'), r(), r(), Key::new(K::Enter)]);
+        assert_eq!(out.iter().map(|k| k.k.clone()).collect::<Vec<_>>(), vec![K::Char('a'), K::Enter, K::Redraw]);
+        assert_eq!(one_redraw(vec![ch('a')]).len(), 1);
+        assert_eq!(map(Event::Resize(40, 10)).map(|k| k.k), Some(K::Redraw));
     }
     #[test]
     fn altgr_types_a_character() {

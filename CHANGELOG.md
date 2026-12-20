@@ -2,6 +2,14 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- **`promptpad --resume`** (also `-r`, or `/resume` inside promptpad) reopens a chat you had inside promptpad, even after closing it. Pick one from your recent chats, newest first: the earlier conversation is shown, and your next message continues it. Nothing is sent until you write.
+
+### Fixed
+- Resizing the window no longer leaves badly wrapped or garbled text: rows are cut to the new width instead of wrapping, the screen is cleared and redrawn once the resize settles, and emoji and CJK characters are measured at their real width.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added

@@ -551,6 +551,86 @@ pub fn parse_codex(line: &str) -> Vec<Ev> {
     out
 }
 
+// ---- saved conversations -----------------------------------------------------------
+
+/// Where Claude Code saved a conversation: `<claude home>/projects/<folder>/<id>.jsonl`.
+/// The folder name is derived from the working folder in a way that has changed
+/// between versions, so every folder is searched for the file.
+pub fn find_claude_transcript(claude_home: &Path, session: &str) -> Option<std::path::PathBuf> {
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return None; }
+    let file = format!("{session}.jsonl");
+    std::fs::read_dir(claude_home.join("projects")).ok()?
+        .flatten()
+        .map(|e| e.path().join(&file))
+        .find(|p| p.is_file())
+}
+
+/// One thing from a saved conversation, to show again.
+#[derive(Debug, PartialEq)]
+pub enum Past {
+    /// Something the user wrote.
+    You(String),
+    /// A reply, a tool call or a tool result, as it arrived live.
+    Ev(Ev),
+    /// Claude summarized what came before (the conversation ran out of room).
+    Summary,
+}
+
+/// The text of a user message: a string, or its text blocks. None when it only
+/// carries tool results.
+fn user_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => {
+            let t: Vec<&str> = a.iter().filter(|c| str_of(c, "type") == "text").map(|c| str_of(c, "text")).collect();
+            (!t.is_empty()).then(|| t.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+fn tag<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let i = s.find(&open)? + open.len();
+    let j = s[i..].find(&format!("</{name}>"))? + i;
+    Some(s[i..j].trim())
+}
+
+/// One line of a conversation Claude Code saved (the JSONL file
+/// [`find_claude_transcript`] finds). Its user and assistant lines have the
+/// same shape as `--output-format stream-json`; everything else (metadata,
+/// subagent side chains, reminders Claude Code added itself) is skipped.
+pub fn parse_claude_saved(line: &str) -> Vec<Past> {
+    let Ok(j) = serde_json::from_str::<Value>(line) else { return vec![] };
+    let flag = |k: &str| j.get(k).and_then(Value::as_bool).unwrap_or(false);
+    if flag("isSidechain") || flag("isMeta") || flag("isVisibleInTranscriptOnly") { return vec![]; }
+    match str_of(&j, "type") {
+        "assistant" => parse_claude(line).into_iter().map(Past::Ev).collect(),
+        "user" if flag("isCompactSummary") => vec![Past::Summary],
+        "user" => {
+            let content = &j["message"]["content"];
+            let Some(text) = user_text(content) else { return parse_claude(line).into_iter().map(Past::Ev).collect() };
+            let t = text.trim();
+            if let Some(name) = tag(t, "command-name") {
+                // A slash command the user typed: show it as typed.
+                let args = tag(t, "command-args").unwrap_or("");
+                return vec![Past::You(format!("{name} {args}").trim().to_string())];
+            }
+            if t.starts_with("<task-notification>") {
+                let Some(id) = tag(t, "tool-use-id") else { return vec![] };
+                let ok = tag(t, "status") == Some("completed");
+                let note = if ok { "done".to_string() } else { tag(t, "status").unwrap_or("stopped").replace('_', " ") };
+                let output = tag(t, "result").or(tag(t, "summary")).unwrap_or("");
+                return vec![Past::Ev(Ev::TaskDone { id: id.into(), ok, note, output: clip(output, 40) })];
+            }
+            // Output of Claude Code's own commands, and notes it added.
+            if t.is_empty() || ["<local-command-", "<system-reminder>", "<command-message>", "<user-memory-input>", "[Request interrupted"].iter().any(|p| t.starts_with(p)) { return vec![]; }
+            vec![Past::You(t.to_string())]
+        }
+        _ => vec![],
+    }
+}
+
 // ---- running ---------------------------------------------------------------------
 
 pub struct Run {
@@ -676,10 +756,60 @@ impl Drop for Run {
     }
 }
 
+/// A conversation as Claude Code 2.1 saves it, trimmed from a real file: metadata
+/// lines, a meta reminder, a prompt, a reply split over several lines, a tool call
+/// and its result, a slash command, a side chain and a background subagent.
+#[cfg(test)]
+pub const SAVED_SAMPLE: &str = r#"{"type":"session-owner","accountUuid":"x","via":"login","sessionId":"5e1f"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-20T20:01:28.028Z","sessionId":"5e1f","content":"Fix the login bug"}
+{"parentUuid":null,"isSidechain":false,"promptId":"p1","type":"user","message":{"role":"user","content":"Fix the login bug\nin auth.rs"},"uuid":"u1","timestamp":"2026-12-20T20:01:28.028Z","cwd":"C:\\work","sessionId":"5e1f"}
+{"parentUuid":"u1","isSidechain":false,"attachment":{"type":"date","date":"2026-12-21"},"type":"attachment","uuid":"a1","sessionId":"5e1f"}
+{"parentUuid":"a1","isSidechain":false,"type":"user","message":{"role":"user","content":"<system-reminder>\nnote\n</system-reminder>"},"isMeta":true,"uuid":"m1","sessionId":"5e1f"}
+{"parentUuid":"m1","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"","signature":"abc"}]},"type":"assistant","uuid":"r0","sessionId":"5e1f"}
+{"parentUuid":"r0","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"Looking at auth.rs first."}]},"type":"assistant","uuid":"r1","sessionId":"5e1f"}
+{"parentUuid":"r1","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test","description":"Run tests"}}]},"type":"assistant","uuid":"r2","sessionId":"5e1f"}
+{"parentUuid":"r2","isSidechain":false,"promptId":"p1","type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"test result: ok","is_error":false}]},"uuid":"t1","toolUseResult":{"stdout":"test result: ok"},"sourceToolAssistantUUID":"r2","sessionId":"5e1f"}
+{"parentUuid":"t1","isSidechain":true,"type":"user","message":{"role":"user","content":"inside a subagent"},"uuid":"s1","sessionId":"5e1f"}
+{"parentUuid":"t1","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_2","type":"message","role":"assistant","content":[{"type":"text","text":"Fixed it."}]},"type":"assistant","uuid":"r3","sessionId":"5e1f"}
+{"type":"last-prompt","lastPrompt":"Fix the login bug","sessionId":"5e1f"}
+{"parentUuid":"r3","isSidechain":false,"type":"user","message":{"role":"user","content":"<command-name>/review</command-name>\n            <command-message>review</command-message>\n            <command-args>auth.rs</command-args>"},"uuid":"c1","sessionId":"5e1f"}
+{"parentUuid":"c1","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"now check the docs"}]},"uuid":"u2","sessionId":"5e1f"}
+{"parentUuid":"u2","isSidechain":false,"message":{"model":"claude-opus-5-5","id":"msg_3","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Agent","input":{"description":"Read the docs","prompt":"Read docs/","subagent_type":"Explore","run_in_background":true}}]},"type":"assistant","uuid":"r4","sessionId":"5e1f"}
+{"parentUuid":"r4","isSidechain":false,"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_2","type":"tool_result","content":[{"type":"text","text":"Async agent launched successfully."}]}]},"uuid":"t2","sessionId":"5e1f"}
+{"parentUuid":"t2","isSidechain":false,"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>a03</task-id>\n<tool-use-id>toolu_2</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Read the docs\" finished</summary>\n<result>The docs are fine.</result>\n</task-notification>"},"uuid":"n1","sessionId":"5e1f"}
+{"parentUuid":"n1","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"uuid":"i1","sessionId":"5e1f"}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agents::{create, NewAgent};
+
+    #[test]
+    fn saved_claude_conversation() {
+        let home = std::env::temp_dir().join(format!("pp-saved-{}", std::process::id()));
+        let folder = home.join("projects").join("C--work");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(home.join("projects").join("C--other")).unwrap();
+        std::fs::write(folder.join("5e1f-aa.jsonl"), SAVED_SAMPLE).unwrap();
+        assert_eq!(find_claude_transcript(&home, "5e1f-aa"), Some(folder.join("5e1f-aa.jsonl")));
+        assert_eq!(find_claude_transcript(&home, "missing"), None);
+        assert_eq!(find_claude_transcript(&home, "../5e1f-aa"), None, "ids can't leave the folder");
+        assert_eq!(find_claude_transcript(&home.join("nowhere"), "5e1f-aa"), None);
+        let _ = std::fs::remove_dir_all(&home);
+
+        let past: Vec<Past> = SAVED_SAMPLE.lines().flat_map(parse_claude_saved).collect();
+        let you: Vec<&str> = past.iter().filter_map(|p| match p { Past::You(t) => Some(t.as_str()), _ => None }).collect();
+        assert_eq!(you, ["Fix the login bug\nin auth.rs", "/review auth.rs", "now check the docs"]);
+        assert!(past.contains(&Past::Ev(Ev::Text("Looking at auth.rs first.".into()))));
+        assert!(past.contains(&Past::Ev(Ev::Text("Fixed it.".into()))));
+        assert!(past.iter().any(|p| matches!(p, Past::Ev(Ev::Tool { id, kind: Kind::Shell, .. }) if id == "toolu_1")));
+        assert!(past.iter().any(|p| matches!(p, Past::Ev(Ev::ToolDone { id, ok: true, .. }) if id == "toolu_1")));
+        assert!(past.iter().any(|p| matches!(p, Past::Ev(Ev::TaskDone { id, ok: true, output, .. }) if id == "toolu_2" && output == "The docs are fine.")));
+        assert!(!format!("{past:?}").contains("inside a subagent"), "side chains are skipped");
+        assert!(!format!("{past:?}").contains("system-reminder"), "meta lines are skipped");
+        assert_eq!(parse_claude_saved(r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued"}}"#), vec![Past::Summary]);
+    }
 
     // Lines captured from Claude Code 2.1 (`-p --output-format stream-json --verbose --include-partial-messages`).
     #[test]
