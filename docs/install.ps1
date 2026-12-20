@@ -1,4 +1,4 @@
-# Installs pp (promptpad) on Windows.
+# Installs promptpad on Windows, as both `promptpad` and the short name `pp`.
 #   irm https://snyype.github.io/promptpad/install.ps1 | iex
 # Installs to %USERPROFILE%\.promptpad\bin (override with PP_INSTALL_DIR) and adds it to your PATH.
 $ErrorActionPreference = 'Stop'
@@ -24,26 +24,29 @@ try {
     if ($expected -ne $actual) { throw "checksum mismatch, nothing was installed" }
 
     Expand-Archive -Path (Join-Path $tmp $asset) -DestinationPath $tmp -Force
-    $target = Join-Path $dir 'pp.exe'
-    $old = Join-Path $dir 'pp.old.exe'
-    Remove-Item $old -Force -ErrorAction SilentlyContinue
-    # A running pp.exe can't be overwritten, but it can be renamed out of the way.
-    if (Test-Path $target) { Move-Item $target $old -Force }
-    Copy-Item (Join-Path $tmp 'pp.exe') $target -Force
-    Remove-Item $old -Force -ErrorAction SilentlyContinue
+    $target = Join-Path $dir 'promptpad.exe'
+    foreach ($name in 'promptpad', 'pp') {
+        $exe = Join-Path $dir "$name.exe"
+        $old = Join-Path $dir "$name.old.exe"
+        Remove-Item $old -Force -ErrorAction SilentlyContinue
+        # A running .exe can't be overwritten, but it can be renamed out of the way.
+        if (Test-Path $exe) { Move-Item $exe $old -Force }
+        Copy-Item (Join-Path $tmp 'pp.exe') $exe -Force
+        Remove-Item $old -Force -ErrorAction SilentlyContinue
+    }
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not $userPath) { $userPath = '' }
     if (($userPath -split ';') -notcontains $dir) {
         [Environment]::SetEnvironmentVariable('Path', (($userPath.TrimEnd(';') + ';' + $dir).TrimStart(';')), 'User')
         $env:Path = "$env:Path;$dir"
-        Write-Host "Added $dir to your PATH. New terminals will find pp."
+        Write-Host "Added $dir to your PATH. New terminals will find promptpad."
     }
-    Write-Host "Installed pp $(& $target --version) to $target"
-    Write-Host "Start it with: pp"
+    Write-Host "Installed promptpad $(& $target --version) to $dir"
+    Write-Host "Start it with: promptpad   (or the short name: pp)"
 }
 catch {
-    Write-Host "pp install: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "promptpad install: $($_.Exception.Message)" -ForegroundColor Red
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

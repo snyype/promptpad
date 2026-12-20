@@ -5,6 +5,7 @@ mod agents;
 mod app;
 mod editor;
 mod input;
+mod session;
 mod store;
 mod style;
 mod term;
@@ -17,20 +18,22 @@ use std::process::ExitCode;
 const HELP: &str = "promptpad — write prompts without fear of hitting Enter, then send them to Claude Code, Codex or Gemini.
 
 Usage
-  pp                        open the editor (your last draft is restored)
-  pp <file>                 open the editor with the text of a file
-  pp --agent <id>           start with this agent selected
-  pp --template <name|none> start with this template active
-  pp --project <name>       start in a saved project
-  pp projects               list your projects
-  pp projects add [folder] [name]   save a folder as a project (default: here)
-  pp agents                 list your agents
-  pp templates              list your templates
-  pp where                  show where promptpad keeps its files
-  pp update [--check]       update pp to the latest release
-  pp changelog              show where to read what changed
+  promptpad                        open the editor (your last draft is restored)
+  promptpad <file>                 open the editor with the text of a file
+  promptpad --agent <id>           start with this agent selected
+  promptpad --template <name|none> start with this template active
+  promptpad --project <name>       start in a saved project
+  promptpad projects               list your projects
+  promptpad projects add [folder] [name]   save a folder as a project (default: here)
+  promptpad agents                 list your agents
+  promptpad templates              list your templates
+  promptpad where                  show where promptpad keeps its files
+  promptpad update [--check]       update promptpad to the latest release
+  promptpad changelog              show where to read what changed
 
-Inside: Enter = new line, Ctrl+S = send, Ctrl+P projects, Ctrl+T templates, Ctrl+G agents, F1 help.";
+pp is a short name for promptpad: every command above also works as pp.
+
+Inside: Enter = new line, Ctrl+S = send, Ctrl+P projects, Ctrl+T templates, Ctrl+G agents, Ctrl+O settings, F1 help.";
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -53,7 +56,7 @@ fn main() -> ExitCode {
                 let check = argv[i + 1..].iter().any(|x| x == "--check");
                 return match update::run(check) {
                     Ok(()) => ExitCode::SUCCESS,
-                    Err(e) => { eprintln!("pp update: {e}"); ExitCode::FAILURE }
+                    Err(e) => { eprintln!("promptpad update: {e}"); ExitCode::FAILURE }
                 };
             }
             "projects" => { cmd = Some((a.to_string(), argv[i + 1..].to_vec())); break; }
@@ -77,6 +80,7 @@ fn main() -> ExitCode {
     }
 
     update::cleanup_old();
+    update::ensure_both_names();
     ignore_ctrl_c();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -123,7 +127,7 @@ fn subcommand(c: &str, rest: &[String]) -> ExitCode {
     let cfg = store::load_config();
     match c {
         "where" => println!("{}", store::paths().root.display()),
-        "changelog" => println!("pp {}\nChangelog: {}", update::VERSION, update::changelog_url(update::VERSION)),
+        "changelog" => println!("promptpad {}\nChangelog: {}", update::VERSION, update::changelog_url(update::VERSION)),
         "templates" => {
             for t in store::list_templates() {
                 let on = if cfg.active_template.as_deref() == Some(t.name.as_str()) { "●" } else { " " };
@@ -167,9 +171,9 @@ fn subcommand(c: &str, rest: &[String]) -> ExitCode {
                     store::save_projects(&projects);
                     println!("Added project \"{name}\" → {dir_s}");
                 }
-                Some(_) => { eprintln!("Usage: pp projects [add [folder] [name]]"); return ExitCode::FAILURE; }
+                Some(_) => { eprintln!("Usage: promptpad projects [add [folder] [name]]"); return ExitCode::FAILURE; }
                 None => {
-                    if projects.is_empty() { println!("No projects yet. Add one with: pp projects add [folder]   (or Ctrl+P inside pp)"); }
+                    if projects.is_empty() { println!("No projects yet. Add one with: promptpad projects add [folder]   (or Ctrl+P inside promptpad)"); }
                     for p in &projects {
                         let on = if cfg.active_project.as_deref() == Some(p.id.as_str()) { "●" } else { " " };
                         let missing = if Path::new(&p.path).is_dir() { "" } else { "  (missing)" };

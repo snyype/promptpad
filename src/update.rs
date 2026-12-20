@@ -1,4 +1,4 @@
-//! `pp update`: fetch the latest GitHub release for this platform, verify its
+//! `promptpad update` (also `pp update`): fetch the latest GitHub release for this platform, verify its
 //! SHA-256, and replace the running binary. Downloads go through the system
 //! `curl` (built into Windows 10+, macOS and most Linux), which keeps TLS out of
 //! the binary.
@@ -34,7 +34,7 @@ fn curl(args: &[&str]) -> io::Result<Vec<u8>> {
         .args(["-fsSL", "--retry", "2", "-H", "User-Agent: promptpad-updater"])
         .args(args)
         .output()
-        .map_err(|e| io::Error::new(e.kind(), format!("couldn't run curl ({e}). Install curl, or download pp from https://github.com/{REPO}/releases")))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("couldn't run curl ({e}). Install curl, or download promptpad from https://github.com/{REPO}/releases")))?;
     if !out.status.success() {
         return Err(io::Error::other(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
@@ -67,55 +67,101 @@ fn sha256_hex(p: &Path) -> io::Result<String> {
     Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Swap `new_bin` in for the running executable.
-fn replace_exe(new_bin: &Path) -> io::Result<PathBuf> {
+/// The running executable, with links resolved.
+fn current_exe() -> io::Result<PathBuf> {
     let exe = env::current_exe()?.canonicalize()?;
-    let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\"));
-    let dir = exe.parent().ok_or_else(|| io::Error::other("can't find pp's folder"))?;
+    Ok(PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\")))
+}
+
+/// promptpad installs under two names, `pp` and `promptpad`. Given one, the other.
+fn other_name(exe: &Path) -> Option<&'static str> {
+    match exe.file_stem()?.to_str()? { "pp" => Some("promptpad"), "promptpad" => Some("pp"), _ => None }
+}
+
+fn exe_name(stem: &str) -> String { if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() } }
+
+/// Put `new_bin` at `target`, even while `target` is running.
+fn swap_in(new_bin: &Path, target: &Path) -> io::Result<()> {
+    let dir = target.parent().ok_or_else(|| io::Error::other("can't find promptpad's folder"))?;
+    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("pp");
     if cfg!(windows) {
         // A running .exe can't be overwritten, but it can be renamed.
-        let old = dir.join("pp.old.exe");
+        let old = dir.join(format!("{stem}.old.exe"));
         let _ = fs::remove_file(&old);
-        fs::rename(&exe, &old)?;
-        if let Err(e) = fs::copy(new_bin, &exe) {
-            let _ = fs::rename(&old, &exe);
+        let moved = target.exists() && fs::rename(target, &old).is_ok();
+        if let Err(e) = fs::copy(new_bin, target) {
+            if moved { let _ = fs::rename(&old, target); }
             return Err(e);
         }
     } else {
-        let tmp = dir.join(".pp.new");
+        let tmp = dir.join(format!(".{stem}.new"));
         fs::copy(new_bin, &tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
         }
-        fs::rename(&tmp, &exe)?;
+        fs::rename(&tmp, target)?;
+    }
+    Ok(())
+}
+
+/// Swap `new_bin` in for the running executable, and for its twin under the
+/// other name when that's a separate file (a link follows by itself).
+fn replace_exe(new_bin: &Path) -> io::Result<PathBuf> {
+    let exe = current_exe()?;
+    swap_in(new_bin, &exe)?;
+    if let (Some(other), Some(dir)) = (other_name(&exe), exe.parent()) {
+        let twin = dir.join(exe_name(other));
+        if fs::symlink_metadata(&twin).map(|m| m.is_file()).unwrap_or(false) { swap_in(new_bin, &twin)?; }
     }
     Ok(exe)
 }
 
-/// Remove the previous binary left behind by an update on Windows.
+/// Make sure promptpad answers to both `pp` and `promptpad` when it lives in
+/// its own install folder (~/.promptpad/bin). Installs from before 1.1 only had `pp`.
+pub fn ensure_both_names() {
+    let _ = (|| -> io::Result<()> {
+        let exe = current_exe()?;
+        let dir = exe.parent().ok_or_else(|| io::Error::other("no folder"))?;
+        let home_bin = crate::store::home_dir().join(".promptpad").join("bin");
+        let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(x, y)| x == y);
+        if !same(dir, &home_bin) { return Ok(()); }
+        let Some(other) = other_name(&exe) else { return Ok(()) };
+        let twin = dir.join(exe_name(other));
+        if fs::symlink_metadata(&twin).is_ok() { return Ok(()); }
+        #[cfg(unix)]
+        { std::os::unix::fs::symlink(exe.file_name().unwrap_or_default(), &twin)?; }
+        #[cfg(not(unix))]
+        { fs::copy(&exe, &twin)?; }
+        Ok(())
+    })();
+}
+
+/// Remove the previous binaries left behind by an update on Windows.
 pub fn cleanup_old() {
     if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() { let _ = fs::remove_file(dir.join("pp.old.exe")); }
+        if let Some(dir) = exe.parent() {
+            for stem in ["pp", "promptpad"] { let _ = fs::remove_file(dir.join(format!("{stem}.old.exe"))); }
+        }
     }
 }
 
 pub fn run(check_only: bool) -> io::Result<()> {
-    println!("Checking for a newer pp…");
+    println!("Checking for a newer promptpad…");
     let tag = latest_tag()?;
     let latest = tag.trim_start_matches('v').to_string();
     if !is_newer(&latest, VERSION) {
-        println!("pp {VERSION} is the latest version.");
+        println!("promptpad {VERSION} is the latest version.");
         return Ok(());
     }
     if check_only {
-        println!("pp {latest} is available (you have {VERSION}). Run `pp update` to install it.");
+        println!("promptpad {latest} is available (you have {VERSION}). Run `promptpad update` to install it.");
         println!("What's new: {}", changelog_url(&latest));
         return Ok(());
     }
     let asset = asset_name().ok_or_else(|| {
-        io::Error::other(format!("there is no prebuilt pp for this system. Build it with: cargo install --git https://github.com/{REPO}"))
+        io::Error::other(format!("there is no prebuilt promptpad for this system. Build it with: cargo install --git https://github.com/{REPO}"))
     })?;
 
     let tmp = env::temp_dir().join(format!("pp-update-{}", std::process::id()));
@@ -124,7 +170,7 @@ pub fn run(check_only: bool) -> io::Result<()> {
         let base = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
         let archive = tmp.join(asset);
         let archive_s = archive.to_string_lossy().into_owned();
-        println!("Downloading pp {latest} ({asset})…");
+        println!("Downloading promptpad {latest} ({asset})…");
         curl(&["-o", &archive_s, &base])?;
         let sums = String::from_utf8_lossy(&curl(&[&format!("{base}.sha256")])?).to_string();
         let expected = sums.split_whitespace().next().unwrap_or("").to_lowercase();
@@ -136,14 +182,14 @@ pub fn run(check_only: bool) -> io::Result<()> {
         let status = Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(&tmp).status()?;
         if !status.success() { return Err(io::Error::other("couldn't unpack the download")); }
         let bin = tmp.join(if cfg!(windows) { "pp.exe" } else { "pp" });
-        if !bin.is_file() { return Err(io::Error::other("the download didn't contain pp")); }
-        replace_exe(&bin).map_err(|e| io::Error::new(e.kind(), format!("couldn't replace pp ({e}). If it is installed in a protected folder, run the update from an elevated terminal.")))
+        if !bin.is_file() { return Err(io::Error::other("the download didn't contain promptpad")); }
+        replace_exe(&bin).map_err(|e| io::Error::new(e.kind(), format!("couldn't replace promptpad ({e}). If it is installed in a protected folder, run the update from an elevated terminal.")))
     })();
     let _ = fs::remove_dir_all(&tmp);
     let exe = result?;
 
     let out = Command::new(&exe).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    println!("\nUpdated pp {VERSION} → {}.", if out.is_empty() { latest.clone() } else { out });
+    println!("\nUpdated promptpad {VERSION} → {}.", if out.is_empty() { latest.clone() } else { out });
     println!("See what's new: {}", changelog_url(&latest));
     Ok(())
 }

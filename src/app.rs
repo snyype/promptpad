@@ -8,6 +8,10 @@ use crate::input::{self, Key, K};
 use crate::store::{self, Agent, AgentsDb, Config, HistoryEntry, Project, Template};
 use crate::style::*;
 use crate::term;
+use crate::session::{self, Access};
+
+mod chat;
+mod settings;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -255,7 +259,7 @@ impl App {
         self.save_draft();
         term::leave();
         if r.is_ok() && !self.ed.is_empty() {
-            println!("{}", gray("promptpad: your draft is saved. Run pp to pick up where you left off."));
+            println!("{}", gray("promptpad: your draft is saved. Run promptpad to pick up where you left off."));
         }
         r
     }
@@ -331,7 +335,7 @@ impl App {
             Some(p) => format!("{}{}{}", gray("project "), cyan(&p.name), if is_dir(&p.path) { String::new() } else { red(" (folder missing)") }),
             None => gray(&format!("folder {}", short_path(&cwd(), 36))),
         };
-        const HINTS: Hints = &[("^S", "send"), ("^P", "project"), ("^T", "templates"), ("^G", "agents"), ("^R", "history"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
+        const HINTS: Hints = &[("^S", "send"), ("^P", "project"), ("^T", "templates"), ("^G", "agents"), ("^R", "history"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
         render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S.")
     }
 
@@ -343,7 +347,8 @@ impl App {
         if k.is_ctrl('p') { self.open_projects()?; return Ok(false); }
         if k.is_ctrl('r') { self.open_history()?; return Ok(false); }
         if k.is_ctrl('q') || k.is_ctrl('c') || k.is_ctrl('d') { return Ok(true); }
-        if k.k == K::F(1) || k.is_ctrl('o') { self.open_help()?; return Ok(false); }
+        if k.k == K::F(1) { self.open_help()?; return Ok(false); }
+        if k.is_ctrl('o') { self.open_settings()?; return Ok(false); }
         if k.is_ctrl('n') {
             if !self.ed.is_empty() { self.ed.set_text(""); self.set_status("Cleared. Ctrl+Z brings it back.", false); }
             return Ok(false);
@@ -590,11 +595,19 @@ impl App {
             ));
             rows.push(format!("{}{}", label("Template"), tpl.as_deref().map(yellow).unwrap_or_else(|| gray("none: your prompt goes as written"))));
             let no_headless = mode == "headless" && a.headless_args.is_empty();
-            rows.push(format!("{}{}", label("Mode"), if mode == "interactive" {
-                format!("{}{}", bold("interactive"), gray("  opens the agent here so you can keep talking to it"))
-            } else {
-                format!("{}{}", bold("headless"), gray(if no_headless { "  not supported by this agent, will open interactive" } else { "  runs once, prints the answer, then comes back" }))
+            rows.push(format!("{}{}", label("Mode"), match mode.as_str() {
+                "inside" => match session::unsupported(&a) {
+                    None => format!("{}{}", bold("inside promptpad"), gray("  replies and tool calls show here; follow-ups use this editor")),
+                    Some(_) => format!("{}{}", bold("inside promptpad"), red("  this agent has no headless command (press m for another mode)")),
+                },
+                "interactive" => format!("{}{}", bold("interactive"), gray("  opens the agent's own interface with your prompt")),
+                _ => format!("{}{}", bold("headless"), gray(if no_headless { "  not supported by this agent, will open interactive" } else { "  runs once, prints the answer, then comes back" })),
             }));
+            if mode == "inside" {
+                let acc = Access::parse(&self.cfg.access);
+                let name = if acc == Access::Full { red(acc.label()) } else { bold(acc.label()) };
+                rows.push(format!("{}{name}{}", label("Access"), gray(&format!("  {}", acc.blurb()))));
+            }
             rows.push(format!(
                 "{}{}  {}",
                 label("Project"),
@@ -608,7 +621,10 @@ impl App {
             let room = h.saturating_sub(rows.len() + 2).max(1);
             scroll = scroll.min(pv.len().saturating_sub(room));
             for l in pv.iter().skip(scroll).take(room) { rows.push(format!("  {}", hl(l))); }
-            let rows = self.finish(rows, &[("Enter", "launch"), ("←/→", "agent"), ("p", "project"), ("t", "template"), ("m", "mode"), ("↑/↓", "scroll"), ("Esc", "back to editing")]);
+            let mut hints = vec![("Enter", "launch"), ("←/→", "agent"), ("p", "project"), ("t", "template"), ("m", "mode")];
+            if mode == "inside" { hints.push(("a", "access")); }
+            hints.extend([("↑/↓", "scroll"), ("Esc", "back to editing")]);
+            let rows = self.finish(rows, &hints);
             draw(&Screen { rows, cursor: None })?;
 
             let n = self.db.agents.len();
@@ -634,7 +650,11 @@ impl App {
                         let i = ids.iter().position(|x| *x == proj).unwrap_or(0);
                         proj = ids[(i + 1) % ids.len()].clone();
                     }
-                    (_, Some('m')) => mode = if mode == "interactive" { "headless".into() } else { "interactive".into() },
+                    (_, Some('m')) => mode = match mode.as_str() { "inside" => "interactive", "interactive" => "headless", _ => "inside" }.into(),
+                    (_, Some('a')) if mode == "inside" => {
+                        self.cfg.access = Access::parse(&self.cfg.access).next().as_str().into();
+                        store::save_config(&self.cfg);
+                    }
                     _ => {}
                 }
             }
@@ -655,6 +675,17 @@ impl App {
         self.set_project(proj.clone());
         let raw = self.ed.text();
         let text = store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref());
+        if mode == "inside" {
+            if let Some(why) = session::unsupported(&agent) {
+                self.set_status(why, true);
+                return Ok(());
+            }
+            store::append_history(&HistoryEntry { ts: store::now_ms(), agent: agent.id.clone(), template: tpl, mode, cwd: dir.clone(), project: proj.clone(), text: raw });
+            self.ed.set_text("");
+            self.save_draft();
+            let place = pname.unwrap_or_else(|| short_path(&dir, 40));
+            return self.chat(agent, text, dir, place, proj);
+        }
         let note = format!("promptpad → {} ({mode}) in {dir}", agent.label);
         let ok = self.external(&note, mode == "headless", || agents::run(&agent, &text, &mode, Path::new(&dir)).map(|_| ()))?;
         if ok {
@@ -1172,7 +1203,17 @@ impl App {
 
 SCREENS
   Ctrl+P   projects       Ctrl+T   templates   Ctrl+G   agents
-  Ctrl+R   history        F1       this help   Ctrl+Q   quit (draft is kept)
+  Ctrl+R   history        Ctrl+O   settings    F1       this help
+  Ctrl+Q   quit (draft is kept)
+
+MODES (Ctrl+O, or m on the send screen)
+  inside promptpad   the agent runs here: replies and tool calls
+                stream in, and follow-ups use this editor (Enter adds a
+                line, Ctrl+S sends, Esc stops it or goes back)
+  interactive   opens the agent's own interface with your prompt
+  headless      runs it once and prints the answer
+  Access (inside promptpad): read only, can edit files, or full access. Change it
+  in settings, with a on the send screen, or Ctrl+O during a chat.
 
 PROJECTS
   Agents start inside the selected project's folder. Ctrl+P to switch or
@@ -1188,10 +1229,9 @@ TEMPLATES
   after the template.
 
 AGENTS
-  Interactive mode opens the agent in this terminal with your prompt, and
-  you come back to promptpad when you exit it. Headless mode runs it once
-  (claude -p, codex exec, gemini -p) and prints the answer.
-  Agents with their own login keep it in {}.
+  Claude Code and Codex show their tool calls inside promptpad and keep the
+  conversation across follow-ups. Other agents with a headless command
+  show their plain output. Agents with their own login keep it in {}.
 
 FILES
   {}", p.profiles.display(), p.root.display());

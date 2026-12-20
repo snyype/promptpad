@@ -144,7 +144,7 @@ fn shim_js(shim: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve(cmd: &str, args: Vec<String>) -> io::Result<(PathBuf, Vec<String>)> {
+pub(crate) fn resolve(cmd: &str, args: Vec<String>) -> io::Result<(PathBuf, Vec<String>)> {
     let p = which(cmd).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, format!("Can't find \"{cmd}\" on your PATH. Install it from the Agents screen (Ctrl+G, then i)."))
     })?;
@@ -178,7 +178,7 @@ fn expand_env(v: &str) -> String {
     out
 }
 
-fn apply_env(a: &Agent, c: &mut Command) -> io::Result<()> {
+pub(crate) fn apply_env(a: &Agent, c: &mut Command) -> io::Result<()> {
     c.env_remove("CLAUDECODE"); // let Claude Code start even if pp was opened from inside it
     for (k, v) in &a.env {
         let val = expand_env(v);
@@ -192,7 +192,7 @@ fn apply_env(a: &Agent, c: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_inherit(a: &Agent, args: Vec<String>, cwd: &Path) -> io::Result<i32> {
+pub(crate) fn spawn_inherit(a: &Agent, args: Vec<String>, cwd: &Path) -> io::Result<i32> {
     let (prog, args) = resolve(&a.command, args)?;
     let mut c = Command::new(prog);
     c.args(args).current_dir(cwd);

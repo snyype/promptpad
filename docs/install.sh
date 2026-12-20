@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs pp (promptpad) on macOS and Linux.
+# Installs promptpad on macOS and Linux, as both `promptpad` and the short name `pp`.
 #   curl -fsSL https://snyype.github.io/promptpad/install.sh | sh
 # Installs to ~/.promptpad/bin (override with PP_INSTALL_DIR) and adds it to your PATH.
 set -eu
@@ -7,7 +7,7 @@ set -eu
 REPO="snyype/promptpad"
 DIR="${PP_INSTALL_DIR:-$HOME/.promptpad/bin}"
 
-fail() { echo "pp install: $*" >&2; exit 1; }
+fail() { echo "promptpad install: $*" >&2; exit 1; }
 
 os=$(uname -s)
 arch=$(uname -m)
@@ -16,12 +16,12 @@ case "$os" in
   Darwin) os_t="apple-darwin" ;;
   MINGW* | MSYS* | CYGWIN*)
     fail "on Windows, run this in PowerShell instead:  irm https://snyype.github.io/promptpad/install.ps1 | iex" ;;
-  *) fail "there is no prebuilt pp for $os. Build it with: cargo install --git https://github.com/$REPO" ;;
+  *) fail "there is no prebuilt promptpad for $os. Build it with: cargo install --git https://github.com/$REPO" ;;
 esac
 case "$arch" in
   x86_64 | amd64) arch_t="x86_64" ;;
   arm64 | aarch64) arch_t="aarch64" ;;
-  *) fail "there is no prebuilt pp for $arch. Build it with: cargo install --git https://github.com/$REPO" ;;
+  *) fail "there is no prebuilt promptpad for $arch. Build it with: cargo install --git https://github.com/$REPO" ;;
 esac
 
 asset="pp-${arch_t}-${os_t}.tar.gz"
@@ -49,7 +49,9 @@ mkdir -p "$DIR"
 mv -f "$tmp/pp" "$DIR/pp.new"
 chmod 755 "$DIR/pp.new"
 mv -f "$DIR/pp.new" "$DIR/pp"
-echo "Installed pp $("$DIR/pp" --version) to $DIR/pp"
+# `promptpad` is a link to `pp`, so updating one updates both.
+ln -sf pp "$DIR/promptpad"
+echo "Installed promptpad $("$DIR/pp" --version) to $DIR"
 
 case ":$PATH:" in
   *":$DIR:"*) ;;
@@ -70,4 +72,4 @@ case ":$PATH:" in
     fi
     ;;
 esac
-echo "Start it with: pp"
+echo "Start it with: promptpad   (or the short name: pp)"

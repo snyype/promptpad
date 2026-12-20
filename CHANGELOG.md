@@ -1,6 +1,23 @@
 # Changelog
 
-All notable changes to pp are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
+All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
+
+## [1.1.0] - 2026-12-20
+
+### Added
+- **Agents run inside promptpad.** The new default mode keeps you in promptpad: Claude Code's and Codex's replies stream in, each tool call shows as one line (`✓ Read src/main.rs`, `$ cargo test`), and you write follow-ups in the same editor, where Enter still only adds a line. Follow-ups continue the same conversation.
+- Choose what an agent running inside promptpad may do: **read only**, **can edit files** or **full access**. When something is blocked, promptpad says so; raise the access with Ctrl+O and press Ctrl+S on an empty box to retry.
+- During a chat, Esc stops the agent, PgUp/PgDn scroll, and Ctrl+T opens the same conversation in the agent's own interface.
+- **Settings screen** (Ctrl+O): agent, mode, access, template and project in one place, saved as you change them.
+- **`promptpad` command.** promptpad now installs as `promptpad` as well as the short name `pp`, and `promptpad update` keeps both up to date. Existing installs get the new name the first time 1.1 opens.
+
+### Changed
+- promptpad calls itself promptpad everywhere: screens, help, messages and the website.
+- If you were using interactive mode in 1.0, 1.1 switches you to the new inside-promptpad mode once. Interactive and headless are still available with `m` on the send screen or in settings.
+- Help (F1) is no longer also on Ctrl+O, which now opens settings.
+
+### Fixed
+- `promptpad update` no longer fails with a 403 error on networks that have used up GitHub's API limit.
 
 ## [1.0.0] - 2026-12-20
 

@@ -46,7 +46,8 @@ pub fn paths() -> &'static Paths {
 // ---- data types ------------------------------------------------------------
 
 fn default_template() -> Option<String> { Some("think-first".into()) }
-fn default_mode() -> String { "interactive".into() }
+fn default_mode() -> String { "inside".into() }
+fn default_access() -> String { "edits".into() }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -59,11 +60,14 @@ pub struct Config {
     pub mode: String,
     #[serde(default)]
     pub active_project: Option<String>,
+    /// What an agent running inside pp may do: "read-only", "edits" or "full".
+    #[serde(default = "default_access")]
+    pub access: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { default_agent: None, active_template: default_template(), mode: default_mode(), active_project: None }
+        Config { default_agent: None, active_template: default_template(), mode: default_mode(), active_project: None, access: default_access() }
     }
 }
 
@@ -222,7 +226,16 @@ pub fn ensure() {
     }
 }
 
-pub fn load_config() -> Config { read_json(&paths().config).unwrap_or_default() }
+pub fn load_config() -> Config {
+    let p = &paths().config;
+    let mut c: Config = read_json(p).unwrap_or_default();
+    // Configs from 1.0 have no "access" key. Move them onto the new default
+    // mode (inside pp) once; after that the saved mode is respected.
+    if c.mode == "interactive" && read_text(p).is_some_and(|t| !t.contains("\"access\"")) {
+        c.mode = default_mode();
+    }
+    c
+}
 pub fn save_config(c: &Config) { write_json(&paths().config, c) }
 
 pub fn load_agents() -> Option<AgentsDb> { read_json(&paths().agents) }
