@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Changelog · promptpad</title>
+  <meta name="description" content="Every release of pp, the terminal prompt editor for Claude Code, Codex and Gemini CLI.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Martian+Mono:wght@400;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="site-head">
+      <a class="brand" href="./"><span class="brand-mark" aria-hidden="true">pp</span>promptpad</a>
+      <nav aria-label="Main">
+        <a href="./#install">Install</a>
+        <a href="./#benchmarks">Benchmarks</a>
+        <a href="changelog.html" aria-current="page">Changelog</a>
+        <a href="https://github.com/snyype/promptpad">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <h1 class="page-title">Changelog</h1>
+      <p class="intro" style="max-width:34rem;color:var(--iron-2)">Every release of pp, newest first. To get the latest, run <code>pp update</code>; when it finishes it links you here.</p>
+      <div id="releases" aria-live="polite">
+        <p>Loading releases…</p>
+      </div>
+    </main>
+
+    <footer class="site-foot">
+      <p>The changelog comes from <a href="https://github.com/snyype/promptpad/blob/main/CHANGELOG.md">CHANGELOG.md</a> in the repository.</p>
+    </footer>
+  </div>
+  <script src="changelog.js"></script>
+</body>
+</html>

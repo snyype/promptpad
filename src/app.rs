@@ -1,0 +1,1200 @@
+//! The promptpad TUI: an editor where Enter never sends, plus screens for
+//! sending, projects, templates, agents and history. Every screen is a small
+//! loop that draws, reads keys, and returns when it is done.
+
+use crate::agents::{self, NewAgent};
+use crate::editor::{parse_list, Editor, VRow};
+use crate::input::{self, Key, K};
+use crate::store::{self, Agent, AgentsDb, Config, HistoryEntry, Project, Template};
+use crate::style::*;
+use crate::term;
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const G: usize = 7; // gutter: "  12 │ "
+const STARTER: &str = "Think it through before you start, and use any skills or tools that fit.\n\n- \n\n## Task\n\n{{prompt}}";
+const TICK: Duration = Duration::from_millis(500);
+
+type Hints = &'static [(&'static str, &'static str)];
+
+pub struct Opts {
+    pub agent: Option<String>,
+    pub template: Option<String>,
+    pub project: Option<String>,
+    pub text: Option<String>,
+}
+
+struct Screen {
+    rows: Vec<String>,
+    cursor: Option<(usize, usize)>,
+}
+
+type Status = Option<(String, bool)>;
+
+// ---- free helpers ----------------------------------------------------------------
+
+fn cwd() -> String { std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()) }
+fn is_dir(p: &str) -> bool { Path::new(p).is_dir() }
+fn norm_path(p: &str) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
+    let s = abs.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+fn same_path(a: &str, b: &str) -> bool { norm_path(a) == norm_path(b) }
+fn expand_home(p: &str) -> String {
+    if p == "~" { return store::home_dir().to_string_lossy().into_owned(); }
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        return store::home_dir().join(rest).to_string_lossy().into_owned();
+    }
+    p.to_string()
+}
+fn first_line(t: &str) -> String { t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string() }
+fn rule(w: usize) -> String { gray(&"─".repeat(w)) }
+
+fn header(title: &str, right: &str, w: usize) -> String {
+    join_lr(&format!("{} {title}", inv(&bold(" promptpad "))), right, w, ' ')
+}
+
+fn footer(st: &Status, w: usize, hints: &[(&str, &str)], right: &str) -> [String; 2] {
+    let s = match st {
+        Some((t, true)) => red(&format!(" {t} ")),
+        Some((t, false)) => green(&format!(" {t} ")),
+        None => String::new(),
+    };
+    let r = if right.is_empty() { String::new() } else { format!(" {right} {}", gray("──")) };
+    [join_lr(&format!("{}{s}", gray("──")), &r, w, '─'), hints_line(hints, w)]
+}
+
+fn draw(sc: &Screen) -> io::Result<()> {
+    let (w, h) = term::size();
+    let mut s = String::from("\x1b[?25l");
+    for y in 0..h {
+        let row = sc.rows.get(y).map(|s| s.as_str()).unwrap_or("");
+        s.push_str(&format!("\x1b[{};1H{}\x1b[0m\x1b[K", y + 1, fit(row, w.saturating_sub(1))));
+    }
+    if let Some((x, y)) = sc.cursor { s.push_str(&format!("\x1b[{};{}H\x1b[?25h", y + 1, x + 1)); }
+    let mut o = io::stdout().lock();
+    o.write_all(s.as_bytes())?;
+    o.flush()
+}
+
+fn style_chunk(line: &[char], r: &VRow) -> String {
+    let t: Vec<char> = line[r.s..r.e].to_vec();
+    let text: String = t.iter().collect();
+    if r.s == 0 {
+        let hashes = line.iter().take_while(|&&c| c == '#').count();
+        if (1..=6).contains(&hashes) && line.get(hashes) == Some(&' ') { return bold(&magenta(&text)); }
+        if let Some(m) = parse_list(line) {
+            let end = m.len.min(t.len());
+            let ind = m.indent.min(end);
+            let a: String = t[..ind].iter().collect();
+            let b: String = t[ind..end].iter().collect();
+            let rest: String = t[end..].iter().collect();
+            let rest = if m.checkbox == Some(true) { gray(&rest) } else { hl(&rest) };
+            return format!("{a}{}{rest}", cyan(&b));
+        }
+    }
+    hl(&text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_editor(ed: &mut Editor, st: &Status, title: &str, right: &str, hints: &[(&str, &str)], placeholder: &str) -> Screen {
+    let (w, h) = term::size();
+    let ww = w.saturating_sub(1);
+    let mut rows = vec![header(title, right, ww), rule(ww)];
+    let hh = h.saturating_sub(4).max(1);
+    let v = ed.view(ww.saturating_sub(G + 1).max(10), hh);
+    for y in 0..hh {
+        match v.rows.get(y) {
+            Some(r) => {
+                let num = if r.s == 0 { format!("{:>4}", r.i + 1) } else { "    ".into() };
+                rows.push(format!("{}{}", gray(&format!("{num} │ ")), style_chunk(&ed.lines[r.i], r)));
+            }
+            None => rows.push(String::new()),
+        }
+    }
+    if ed.is_empty() && ed.lines.len() == 1 && !placeholder.is_empty() {
+        rows[2] = format!("{}{}", gray("   1 │ "), gray(placeholder));
+    }
+    let more = if v.total > hh { format!("{}% · ", ((ed.scroll + hh) * 100) / v.total) } else { String::new() };
+    let info = gray(&format!("{more}Ln {}, Col {} · {} words", ed.row + 1, ed.col + 1, ed.word_count()));
+    rows.extend(footer(st, ww, hints, &info));
+    Screen { rows, cursor: Some((G + v.cx, 2 + v.cy)) }
+}
+
+/// Editing keys shared by the prompt and template editors. Returns a status message, if any.
+fn edit_key(ed: &mut Editor, k: &Key) -> Option<String> {
+    if k.is_clear_all() {
+        if ed.is_empty() { return None; }
+        ed.set_text("");
+        return Some("Cleared everything. Ctrl+Z brings it back.".into());
+    }
+    let word = k.ctrl || k.alt;
+    match &k.k {
+        K::Paste(t) => ed.insert_text(t, "paste"),
+        K::Char(c) if k.ctrl => match c {
+            'a' => ed.home(),
+            'e' => ed.end(),
+            'b' => ed.toggle_bullet(),
+            'l' => ed.toggle_numbered(),
+            'x' => ed.toggle_checkbox(),
+            'k' => ed.kill_to_end(),
+            'u' => ed.kill_to_start(),
+            'w' => ed.delete_word_back(),
+            'z' => ed.undo(),
+            'y' => ed.redo(),
+            _ => {}
+        },
+        K::Char(c) if !k.alt => ed.insert_text(&c.to_string(), "type"),
+        K::Enter if !k.alt => ed.newline(),
+        K::Backspace => if word { ed.delete_word_back() } else { ed.backspace() },
+        K::Delete => if k.ctrl { ed.delete_word_fwd() } else { ed.del() },
+        K::Tab => ed.tab(),
+        K::BackTab => ed.outdent(),
+        K::Left => if word { ed.word_left() } else { ed.left() },
+        K::Right => if word { ed.word_right() } else { ed.right() },
+        K::Up => if k.alt { ed.move_line(-1) } else { ed.up() },
+        K::Down => if k.alt { ed.move_line(1) } else { ed.down() },
+        K::Home => if k.ctrl { ed.doc_start() } else { ed.home() },
+        K::End => if k.ctrl { ed.doc_end() } else { ed.end() },
+        K::PageUp => ed.page(-1),
+        K::PageDown => ed.page(1),
+        _ => {}
+    }
+    None
+}
+
+fn drives() -> Vec<String> {
+    "CDEFGHIJKLMNOPQRSTUVWXYZAB".chars().map(|l| format!("{l}:\\")).filter(|d| is_dir(d)).collect()
+}
+
+// ---- list screens ------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct Item {
+    label: String,
+    tag: String,
+    detail: String,
+}
+
+impl Item {
+    fn new(label: impl Into<String>, detail: impl Into<String>) -> Self { Item { label: label.into(), tag: String::new(), detail: detail.into() } }
+    fn tagged(mut self, on: bool) -> Self { self.tag = if on { green("●") } else { " ".into() }; self }
+}
+
+struct ListSpec {
+    title: String,
+    subtitle: Option<String>,
+    items: Vec<Item>,
+    previews: Option<Vec<String>>,
+    preview_title: &'static str,
+    hints: Hints,
+    empty: &'static str,
+}
+
+#[derive(Default)]
+struct LS {
+    sel: usize,
+    scroll: usize,
+}
+
+enum LE {
+    Select(usize),
+    Key(Key),
+    Cancel,
+}
+
+// ---- the app ------------------------------------------------------------------------
+
+pub struct App {
+    cfg: Config,
+    db: AgentsDb,
+    templates: Vec<Template>,
+    projects: Vec<Project>,
+    project: Option<String>,
+    ed: Editor,
+    status: Option<(String, bool, Instant)>,
+    last_save: Instant,
+}
+
+impl App {
+    pub fn new(o: Opts) -> Self {
+        store::ensure();
+        let mut cfg = store::load_config();
+        let db = store::load_agents().unwrap_or_else(|| {
+            let d = agents::default_db();
+            store::save_agents(&d);
+            d
+        });
+        if !db.agents.iter().any(|a| Some(&a.id) == cfg.default_agent.as_ref()) {
+            cfg.default_agent = db.agents.first().map(|a| a.id.clone());
+        }
+        if let Some(a) = &o.agent {
+            if db.agents.iter().any(|x| &x.id == a) { cfg.default_agent = Some(a.clone()); }
+        }
+        let templates = store::list_templates();
+        if let Some(t) = &o.template { cfg.active_template = if t == "none" { None } else { Some(t.clone()) }; }
+        if let Some(t) = &cfg.active_template {
+            if !templates.iter().any(|x| &x.name == t) { cfg.active_template = None; }
+        }
+        let projects = store::load_projects();
+        let text = o.text.clone().unwrap_or_else(store::load_draft);
+        let mut app = App { cfg, db, templates, projects, project: None, ed: Editor::new(&text), status: None, last_save: Instant::now() };
+        app.project = app.start_project(o.project.as_deref());
+        if o.project.is_some() && app.project.is_none() {
+            app.set_status(format!("No project called \"{}\". Using the current folder.", o.project.unwrap()), true);
+        }
+        app
+    }
+
+    pub fn run(mut self) -> io::Result<()> {
+        term::enter()?;
+        let r = self.main_loop();
+        self.save_draft();
+        term::leave();
+        if r.is_ok() && !self.ed.is_empty() {
+            println!("{}", gray("promptpad: your draft is saved. Run pp to pick up where you left off."));
+        }
+        r
+    }
+
+    fn main_loop(&mut self) -> io::Result<()> {
+        loop {
+            let sc = self.render_main();
+            draw(&sc)?;
+            for k in self.keys()? {
+                if self.main_key(k)? { return Ok(()); }
+            }
+            if self.ed.dirty && self.last_save.elapsed() > Duration::from_millis(400) { self.save_draft(); }
+        }
+    }
+
+    fn keys(&mut self) -> io::Result<Vec<Key>> { input::read_keys(TICK) }
+
+    fn save_draft(&mut self) {
+        store::save_draft(&self.ed.text());
+        self.ed.dirty = false;
+        self.last_save = Instant::now();
+    }
+
+    fn set_status(&mut self, t: impl Into<String>, err: bool) { self.status = Some((t.into(), err, Instant::now())); }
+    fn st(&self) -> Status {
+        self.status.as_ref().filter(|s| s.2.elapsed() < Duration::from_secs(5)).map(|s| (s.0.clone(), s.1))
+    }
+
+    fn agent(&self) -> Option<&Agent> { self.db.agents.iter().find(|a| Some(&a.id) == self.cfg.default_agent.as_ref()) }
+    fn template(&self, name: Option<&str>) -> Option<&Template> { name.and_then(|n| self.templates.iter().find(|t| t.name == n)) }
+    fn project_by(&self, id: Option<&str>) -> Option<&Project> { id.and_then(|i| self.projects.iter().find(|p| p.id == i)) }
+    fn work_dir(&self, id: Option<&str>) -> String { self.project_by(id).map(|p| p.path.clone()).unwrap_or_else(cwd) }
+    fn reload_templates(&mut self) { self.templates = store::list_templates(); }
+
+    // ---- projects ---------------------------------------------------------------
+    /// The project named on the command line; else the saved project that
+    /// contains the folder pp started in; else, when started from the home
+    /// folder, the last project used; else none (the current folder).
+    fn start_project(&self, name: Option<&str>) -> Option<String> {
+        if let Some(n) = name {
+            let n = n.to_lowercase();
+            return self.projects.iter().find(|p| p.id == n || p.name.to_lowercase() == n).map(|p| p.id.clone());
+        }
+        let here = norm_path(&cwd());
+        let sep = std::path::MAIN_SEPARATOR;
+        let inside = self.projects.iter()
+            .filter(|p| { let pp = norm_path(&p.path); here == pp || here.starts_with(&format!("{pp}{sep}")) })
+            .max_by_key(|p| p.path.len());
+        if let Some(p) = inside { return Some(p.id.clone()); }
+        if same_path(&cwd(), &store::home_dir().to_string_lossy()) {
+            return self.cfg.active_project.clone().filter(|id| self.projects.iter().any(|p| &p.id == id));
+        }
+        None
+    }
+
+    fn set_project(&mut self, id: Option<String>) {
+        self.cfg.active_project = id.clone();
+        self.project = id;
+        store::save_config(&self.cfg);
+    }
+
+    // ---- main editor ------------------------------------------------------------
+    fn render_main(&mut self) -> Screen {
+        let st = self.st();
+        let title = format!(
+            "{}{}{}{}",
+            gray("agent "),
+            self.agent().map(|a| cyan(&a.label)).unwrap_or_else(|| red("none")),
+            gray("   template "),
+            self.cfg.active_template.as_deref().map(yellow).unwrap_or_else(|| gray("none")),
+        );
+        let right = match self.project_by(self.project.as_deref()) {
+            Some(p) => format!("{}{}{}", gray("project "), cyan(&p.name), if is_dir(&p.path) { String::new() } else { red(" (folder missing)") }),
+            None => gray(&format!("folder {}", short_path(&cwd(), 36))),
+        };
+        const HINTS: Hints = &[("^S", "send"), ("^P", "project"), ("^T", "templates"), ("^G", "agents"), ("^R", "history"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
+        render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S.")
+    }
+
+    /// Returns true to quit.
+    fn main_key(&mut self, k: Key) -> io::Result<bool> {
+        if k.is_ctrl('s') || (k.alt && k.k == K::Enter) { self.open_send()?; return Ok(false); }
+        if k.is_ctrl('t') { self.open_templates()?; return Ok(false); }
+        if k.is_ctrl('g') { self.open_agents()?; return Ok(false); }
+        if k.is_ctrl('p') { self.open_projects()?; return Ok(false); }
+        if k.is_ctrl('r') { self.open_history()?; return Ok(false); }
+        if k.is_ctrl('q') || k.is_ctrl('c') || k.is_ctrl('d') { return Ok(true); }
+        if k.k == K::F(1) || k.is_ctrl('o') { self.open_help()?; return Ok(false); }
+        if k.is_ctrl('n') {
+            if !self.ed.is_empty() { self.ed.set_text(""); self.set_status("Cleared. Ctrl+Z brings it back.", false); }
+            return Ok(false);
+        }
+        if k.k == K::Esc { return Ok(false); }
+        if let Some(msg) = edit_key(&mut self.ed, &k) { self.set_status(msg, false); }
+        Ok(false)
+    }
+
+    // ---- generic screens ----------------------------------------------------------
+    fn render_list(&self, sp: &ListSpec, st: &mut LS) -> Screen {
+        let (w, h) = term::size();
+        let ww = w.saturating_sub(1);
+        let mut rows = vec![header(&bold(&sp.title), "", ww), rule(ww)];
+        if let Some(sub) = &sp.subtitle {
+            for l in wrap_plain(sub, ww.saturating_sub(2)) { rows.push(format!(" {}", gray(&l))); }
+            rows.push(String::new());
+        }
+        let n = sp.items.len();
+        if n > 0 && st.sel >= n { st.sel = n - 1; }
+        let avail = h.saturating_sub(rows.len() + 2).max(1);
+        let has_prev = sp.previews.is_some() && n > 0;
+        let list_h = if has_prev { (avail * 45 / 100).min(n).max(1) } else { avail };
+        if n == 0 { rows.push(format!("  {}", gray(sp.empty))); }
+        if st.sel < st.scroll { st.scroll = st.sel; }
+        if st.sel >= st.scroll + list_h { st.scroll = st.sel + 1 - list_h; }
+        let label_w = (sp.items.iter().map(|i| vlen(&i.label)).max().unwrap_or(4).max(4) + 2).min(38);
+        for idx in st.scroll..(st.scroll + list_h).min(n) {
+            let it = &sp.items[idx];
+            let on = idx == st.sel;
+            let lab = fit(&it.label, label_w);
+            rows.push(format!(
+                "{}{} {}{}",
+                if on { cyan(" › ") } else { "   ".into() },
+                if on { bold(&lab) } else { lab },
+                if it.tag.is_empty() { String::new() } else { format!("{} ", it.tag) },
+                gray(&it.detail)
+            ));
+        }
+        if has_prev {
+            rows.push(String::new());
+            rows.push(gray(&format!("── {} {}", sp.preview_title, "─".repeat(ww.saturating_sub(12)))));
+            let pv = wrap_plain(&sp.previews.as_ref().unwrap()[st.sel], ww.saturating_sub(3));
+            let room = h.saturating_sub(rows.len() + 2);
+            for l in pv.iter().take(room) { rows.push(format!("  {}", hl(l))); }
+            if pv.len() > room && room > 0 {
+                let last = rows.len() - 1;
+                rows[last] = format!("  {}", gray(&format!("… {} more lines", pv.len() - room + 1)));
+            }
+        }
+        rows.resize(h.saturating_sub(2), String::new());
+        let info = if n > 0 { gray(&format!("{}/{}", st.sel + 1, n)) } else { String::new() };
+        rows.extend(footer(&self.st(), ww, sp.hints, &info));
+        Screen { rows, cursor: None }
+    }
+
+    fn list(&mut self, sp: &ListSpec, st: &mut LS) -> io::Result<LE> {
+        loop {
+            let sc = self.render_list(sp, st);
+            draw(&sc)?;
+            let n = sp.items.len();
+            for k in self.keys()? {
+                match k.k {
+                    K::Up => st.sel = st.sel.saturating_sub(1),
+                    K::Down => { if st.sel + 1 < n { st.sel += 1 } }
+                    K::PageUp => st.sel = st.sel.saturating_sub(10),
+                    K::PageDown => st.sel = (st.sel + 10).min(n.saturating_sub(1)),
+                    K::Home => st.sel = 0,
+                    K::End => st.sel = n.saturating_sub(1),
+                    K::Esc => return Ok(LE::Cancel),
+                    K::Char('q') if k.ctrl => return Ok(LE::Cancel),
+                    K::Enter => { if n > 0 { return Ok(LE::Select(st.sel)); } }
+                    K::Redraw => {}
+                    _ => return Ok(LE::Key(k)),
+                }
+            }
+        }
+    }
+
+    fn simple_rows(&self, title: &str, body: &str) -> Vec<String> {
+        let (w, _) = term::size();
+        let ww = w.saturating_sub(1);
+        let mut rows = vec![header(&bold(title), "", ww), rule(ww), String::new()];
+        for l in wrap_plain(body, ww.saturating_sub(2)) { rows.push(format!(" {l}")); }
+        rows
+    }
+
+    fn finish(&self, mut rows: Vec<String>, hints: &[(&str, &str)]) -> Vec<String> {
+        let (w, h) = term::size();
+        rows.resize(h.saturating_sub(2), String::new());
+        rows.extend(footer(&self.st(), w.saturating_sub(1), hints, ""));
+        rows
+    }
+
+    fn ask_text(&mut self, title: &str, prompt: &str, value: &str, mask: bool, hint: &str) -> io::Result<Option<String>> {
+        let mut v: Vec<char> = value.chars().collect();
+        let mut cur = v.len();
+        loop {
+            let (w, _) = term::size();
+            let mut rows = self.simple_rows(title, prompt);
+            rows.push(String::new());
+            let fw = w.saturating_sub(6).max(5);
+            let off = (cur + 1).saturating_sub(fw);
+            let shown: String = if mask { "•".repeat(v.len()) } else { v.iter().collect() };
+            let shown: String = shown.chars().skip(off).take(fw).collect();
+            rows.push(format!(" {} {shown}", cyan("›")));
+            let cy = rows.len() - 1;
+            rows.push(String::new());
+            for l in wrap_plain(hint, w.saturating_sub(3)) { if !hint.is_empty() { rows.push(format!(" {}", gray(&l))); } }
+            let rows = self.finish(rows, &[("Enter", "OK"), ("Esc", "cancel")]);
+            draw(&Screen { rows, cursor: Some((3 + cur - off, cy)) })?;
+            for k in self.keys()? {
+                match &k.k {
+                    K::Enter => return Ok(Some(v.iter().collect())),
+                    K::Esc => return Ok(None),
+                    _ if k.is_clear_all() || k.is_ctrl('u') => { v.clear(); cur = 0; }
+                    K::Char(c) if !k.ctrl && !k.alt => { v.insert(cur, *c); cur += 1; }
+                    K::Paste(t) => {
+                        for c in t.lines().next().unwrap_or("").chars() { v.insert(cur, c); cur += 1; }
+                    }
+                    K::Backspace => { if cur > 0 { cur -= 1; v.remove(cur); } }
+                    K::Delete => { if cur < v.len() { v.remove(cur); } }
+                    K::Left => cur = cur.saturating_sub(1),
+                    K::Right => cur = (cur + 1).min(v.len()),
+                    K::Home => cur = 0,
+                    K::End => cur = v.len(),
+                    K::Char('a') if k.ctrl => cur = 0,
+                    K::Char('e') if k.ctrl => cur = v.len(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn ask_yes_no(&mut self, title: &str, msg: &str, def: bool) -> io::Result<Option<bool>> {
+        loop {
+            let mut rows = self.simple_rows(title, msg);
+            rows.push(String::new());
+            rows.push(format!(" {}", if def { format!("{}{}", bold(&cyan("[Y]es")), gray(" / [n]o")) } else { format!("{}{}", gray("[y]es / "), bold(&cyan("[N]o"))) }));
+            let rows = self.finish(rows, &[("y", "yes"), ("n", "no"), ("Enter", if def { "yes" } else { "no" }), ("Esc", "cancel")]);
+            draw(&Screen { rows, cursor: None })?;
+            for k in self.keys()? {
+                match (k.plain().map(|c| c.to_ascii_lowercase()), &k.k) {
+                    (Some('y'), _) => return Ok(Some(true)),
+                    (Some('n'), _) => return Ok(Some(false)),
+                    (_, K::Enter) => return Ok(Some(def)),
+                    (_, K::Esc) => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn ask_pick(&mut self, title: &str, subtitle: &str, items: Vec<Item>) -> io::Result<Option<usize>> {
+        let spec = ListSpec {
+            title: title.into(), subtitle: Some(subtitle.into()), items, previews: None, preview_title: "",
+            hints: &[("↑/↓", "move"), ("Enter", "choose"), ("Esc", "cancel")], empty: "",
+        };
+        let mut st = LS::default();
+        loop {
+            match self.list(&spec, &mut st)? {
+                LE::Select(i) => return Ok(Some(i)),
+                LE::Cancel => return Ok(None),
+                LE::Key(_) => {}
+            }
+        }
+    }
+
+    fn show_message(&mut self, title: &str, text: &str) -> io::Result<()> {
+        let mut scroll = 0usize;
+        loop {
+            let (w, h) = term::size();
+            let ww = w.saturating_sub(1);
+            let body = wrap_plain(text, ww.saturating_sub(2));
+            let room = h.saturating_sub(4);
+            scroll = scroll.min(body.len().saturating_sub(room));
+            let mut rows = vec![header(&bold(title), "", ww), rule(ww)];
+            for l in body.iter().skip(scroll).take(room) { rows.push(format!(" {l}")); }
+            let rows = self.finish(rows, &[("↑/↓", "scroll"), ("Esc / Enter", "close")]);
+            draw(&Screen { rows, cursor: None })?;
+            for k in self.keys()? {
+                match k.k {
+                    K::Up => scroll = scroll.saturating_sub(1),
+                    K::Down => scroll += 1,
+                    K::PageUp => scroll = scroll.saturating_sub(10),
+                    K::PageDown => scroll += 10,
+                    K::Esc | K::Enter | K::Char('q') => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Hand the terminal to another program, then come back. Returns whether it ran.
+    fn external(&mut self, note: &str, wait: bool, f: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+        term::leave();
+        println!("\n{}\n", cyan(note));
+        let r = f();
+        let ok = r.is_ok();
+        if let Err(e) = r { println!("\n{}", red(&format!("✗ {e}"))); }
+        if wait || !ok {
+            print!("\n{}", gray("Press any key to go back to promptpad…"));
+            io::stdout().flush()?;
+            term::wait_key()?;
+        }
+        term::enter()?;
+        Ok(ok)
+    }
+
+    // ---- send ---------------------------------------------------------------------
+    fn open_send(&mut self) -> io::Result<()> {
+        if self.ed.is_empty() {
+            self.set_status("Nothing to send yet. Write a prompt first.", true);
+            return Ok(());
+        }
+        if self.db.agents.is_empty() {
+            if self.ask_yes_no("No agents", "You have no agents set up yet. Add one now?", true)? == Some(true) { self.add_agent()?; }
+            if self.db.agents.is_empty() { return Ok(()); }
+        }
+        let mut ai = self.db.agents.iter().position(|a| Some(&a.id) == self.cfg.default_agent.as_ref()).unwrap_or(0);
+        let mut tpl = self.cfg.active_template.clone();
+        let mut mode = self.cfg.mode.clone();
+        let mut proj = self.project.clone();
+        let mut scroll = 0usize;
+        let mut inst: HashMap<String, bool> = HashMap::new();
+        loop {
+            let (w, h) = term::size();
+            let ww = w.saturating_sub(1);
+            let a = self.db.agents[ai].clone();
+            let installed = *inst.entry(a.id.clone()).or_insert_with(|| agents::which(&a.command).is_some());
+            let dir = self.work_dir(proj.as_deref());
+            let pname = self.project_by(proj.as_deref()).map(|p| p.name.clone());
+            let text = store::compose(&self.ed.text(), self.template(tpl.as_deref()), &dir, pname.as_deref());
+            let label = |s: &str| format!("  {}", gray(&format!("{s:<10}")));
+            let many = self.db.agents.len() > 1;
+            let mut rows = vec![header(&bold("Ready to send"), "", ww), rule(ww), String::new()];
+            rows.push(format!(
+                "{}{}{}{}   {}",
+                label("Agent"),
+                if many { cyan("‹ ") } else { String::new() },
+                bold(&a.label),
+                if many { cyan(" ›") } else { String::new() },
+                if installed { green("ready") } else { red(&format!("\"{}\" isn't installed (Ctrl+G to set it up)", a.command)) }
+            ));
+            rows.push(format!("{}{}", label("Template"), tpl.as_deref().map(yellow).unwrap_or_else(|| gray("none: your prompt goes as written"))));
+            let no_headless = mode == "headless" && a.headless_args.is_empty();
+            rows.push(format!("{}{}", label("Mode"), if mode == "interactive" {
+                format!("{}{}", bold("interactive"), gray("  opens the agent here so you can keep talking to it"))
+            } else {
+                format!("{}{}", bold("headless"), gray(if no_headless { "  not supported by this agent, will open interactive" } else { "  runs once, prints the answer, then comes back" }))
+            }));
+            rows.push(format!(
+                "{}{}  {}",
+                label("Project"),
+                pname.as_deref().map(bold).unwrap_or_else(|| gray("current folder")),
+                if is_dir(&dir) { gray(&short_path(&dir, ww.saturating_sub(40).max(10))) } else { red(&format!("folder not found: {dir}")) }
+            ));
+            rows.push(String::new());
+            let nlines = text.lines().count();
+            rows.push(join_lr(&gray("── what the agent will receive "), &gray(&format!(" {nlines} lines · {} chars ──", text.chars().count())), ww, '─'));
+            let pv = wrap_plain(&text, ww.saturating_sub(4));
+            let room = h.saturating_sub(rows.len() + 2).max(1);
+            scroll = scroll.min(pv.len().saturating_sub(room));
+            for l in pv.iter().skip(scroll).take(room) { rows.push(format!("  {}", hl(l))); }
+            let rows = self.finish(rows, &[("Enter", "launch"), ("←/→", "agent"), ("p", "project"), ("t", "template"), ("m", "mode"), ("↑/↓", "scroll"), ("Esc", "back to editing")]);
+            draw(&Screen { rows, cursor: None })?;
+
+            let n = self.db.agents.len();
+            for k in self.keys()? {
+                match (&k.k, k.plain()) {
+                    (K::Esc, _) => return Ok(()),
+                    (K::Char('q'), _) if k.ctrl => return Ok(()),
+                    (K::Enter, _) => return self.launch(ai, tpl, mode, proj),
+                    (K::Char('s'), _) if k.ctrl => return self.launch(ai, tpl, mode, proj),
+                    (K::Left, _) => ai = (ai + n - 1) % n,
+                    (K::Right | K::Tab, _) => ai = (ai + 1) % n,
+                    (K::Up, _) => scroll = scroll.saturating_sub(1),
+                    (K::Down, _) => scroll += 1,
+                    (K::PageUp, _) => scroll = scroll.saturating_sub(10),
+                    (K::PageDown, _) => scroll += 10,
+                    (_, Some('t')) => {
+                        let names: Vec<Option<String>> = std::iter::once(None).chain(self.templates.iter().map(|t| Some(t.name.clone()))).collect();
+                        let i = names.iter().position(|x| *x == tpl).unwrap_or(0);
+                        tpl = names[(i + 1) % names.len()].clone();
+                    }
+                    (_, Some('p')) => {
+                        let ids: Vec<Option<String>> = std::iter::once(None).chain(self.projects.iter().map(|p| Some(p.id.clone()))).collect();
+                        let i = ids.iter().position(|x| *x == proj).unwrap_or(0);
+                        proj = ids[(i + 1) % ids.len()].clone();
+                    }
+                    (_, Some('m')) => mode = if mode == "interactive" { "headless".into() } else { "interactive".into() },
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn launch(&mut self, ai: usize, tpl: Option<String>, mode: String, proj: Option<String>) -> io::Result<()> {
+        let agent = self.db.agents[ai].clone();
+        let dir = self.work_dir(proj.as_deref());
+        let pname = self.project_by(proj.as_deref()).map(|p| p.name.clone());
+        if !is_dir(&dir) {
+            self.set_status(format!("The project folder doesn't exist anymore: {dir}"), true);
+            return Ok(());
+        }
+        self.cfg.default_agent = Some(agent.id.clone());
+        self.cfg.active_template = tpl.clone();
+        self.cfg.mode = mode.clone();
+        self.set_project(proj.clone());
+        let raw = self.ed.text();
+        let text = store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref());
+        let note = format!("promptpad → {} ({mode}) in {dir}", agent.label);
+        let ok = self.external(&note, mode == "headless", || agents::run(&agent, &text, &mode, Path::new(&dir)).map(|_| ()))?;
+        if ok {
+            store::append_history(&HistoryEntry { ts: store::now_ms(), agent: agent.id.clone(), template: tpl, mode, cwd: dir, project: proj, text: raw });
+            self.ed.set_text("");
+            self.save_draft();
+            self.set_status(format!("Sent to {}. Ctrl+Z brings the prompt back, Ctrl+R shows history.", agent.label), false);
+        }
+        Ok(())
+    }
+
+    // ---- templates ----------------------------------------------------------------
+    fn open_templates(&mut self) -> io::Result<()> {
+        let mut st = LS { sel: self.cfg.active_template.as_deref().and_then(|a| self.templates.iter().position(|t| t.name == a)).map(|i| i + 1).unwrap_or(0), scroll: 0 };
+        loop {
+            let active = self.cfg.active_template.clone();
+            let mut items = vec![Item::new("(none)", "send prompts exactly as written").tagged(active.is_none())];
+            let mut previews = vec!["Your prompt is sent unchanged.".to_string()];
+            for t in &self.templates {
+                items.push(Item::new(&t.name, &t.description).tagged(active.as_deref() == Some(t.name.as_str())));
+                previews.push(t.body.clone());
+            }
+            let spec = ListSpec {
+                title: "Templates".into(),
+                subtitle: Some(format!("The active template (●) wraps every prompt you send. {{{{prompt}}}} marks where your text goes. Templates are plain .md files in {}", store::paths().templates.display())),
+                items, previews: Some(previews), preview_title: "template",
+                hints: &[("Enter", "use"), ("e", "edit"), ("n", "new"), ("s", "save prompt as template"), ("i", "insert into prompt"), ("c", "copy"), ("d", "delete"), ("Esc", "back")],
+                empty: "",
+            };
+            let ev = self.list(&spec, &mut st)?;
+            let cur = if st.sel > 0 { self.templates.get(st.sel - 1).cloned() } else { None };
+            match ev {
+                LE::Cancel => return Ok(()),
+                LE::Select(i) => {
+                    self.cfg.active_template = if i == 0 { None } else { Some(self.templates[i - 1].name.clone()) };
+                    store::save_config(&self.cfg);
+                    let msg = match &self.cfg.active_template {
+                        Some(n) => format!("Template \"{n}\" will wrap your prompt"),
+                        None => "No template: prompts go as written".into(),
+                    };
+                    self.set_status(msg, false);
+                    return Ok(());
+                }
+                LE::Key(k) => match (k.plain(), cur) {
+                    (Some('e'), Some(t)) => self.edit_template(t, false)?,
+                    (Some('n'), _) => self.new_template(None)?,
+                    (Some('s'), _) => {
+                        if self.ed.is_empty() { self.set_status("The editor is empty.", true); } else { let body = self.ed.text(); self.new_template(Some(body))?; }
+                    }
+                    (Some('i'), Some(t)) => {
+                        let (a, b) = match t.body.find("{{prompt}}") {
+                            Some(i) => (t.body[..i].to_string(), t.body[i + 10..].replace("{{prompt}}", "")),
+                            None => (t.body.clone(), String::new()),
+                        };
+                        self.ed.insert_around(&a, &b);
+                        self.set_status(format!("Inserted \"{}\". Your cursor is where {{{{prompt}}}} was.", t.name), false);
+                        return Ok(());
+                    }
+                    (Some('c'), Some(t)) => {
+                        let name = self.ask_text("Copy template", "Name for the copy:", &format!("{}-copy", t.name), false, "")?;
+                        let name = slug(&name.unwrap_or_default());
+                        if name.is_empty() { continue; }
+                        if self.templates.iter().any(|x| x.name == name) { self.set_status(format!("\"{name}\" already exists"), true); continue; }
+                        store::save_template(&name, &t.description, &t.body);
+                        self.reload_templates();
+                        self.set_status(format!("Copied to \"{name}\""), false);
+                    }
+                    (Some('d'), Some(t)) => {
+                        let msg = format!("Delete the template \"{}\"? This removes {}.", t.name, t.file.display());
+                        if self.ask_yes_no("Delete template", &msg, false)? == Some(true) {
+                            store::delete_template(&t.name);
+                            if self.cfg.active_template.as_deref() == Some(t.name.as_str()) { self.cfg.active_template = None; store::save_config(&self.cfg); }
+                            self.reload_templates();
+                            self.set_status(format!("Deleted \"{}\"", t.name), false);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn new_template(&mut self, body: Option<String>) -> io::Result<()> {
+        let raw = self.ask_text("New template", "Name (letters, numbers and dashes):", "", false, "Example: refactor-safely")?;
+        let name = slug(&raw.unwrap_or_default());
+        if name.is_empty() { return Ok(()); }
+        if self.templates.iter().any(|t| t.name == name) {
+            self.set_status(format!("A template called \"{name}\" already exists"), true);
+            return Ok(());
+        }
+        let Some(description) = self.ask_text("New template", "One line about what it is for (optional):", "", false, "")? else { return Ok(()) };
+        let t = Template { name, description, body: body.unwrap_or_else(|| STARTER.into()), file: PathBuf::new() };
+        self.edit_template(t, true)
+    }
+
+    fn edit_template(&mut self, mut t: Template, is_new: bool) -> io::Result<()> {
+        let mut ed = Editor::new(&t.body);
+        ed.cursor_to_start();
+        let mut meta_changed = false;
+        const HINTS: Hints = &[("^S", "save"), ("Esc", "close"), ("^D", "description"), ("^B", "bullet"), ("^L", "1."), ("Tab", "indent"), ("^Z", "undo"), ("{{prompt}}", "your text goes here")];
+        loop {
+            let title = format!(
+                "{}{}{}{}",
+                bold("Editing template "),
+                yellow(&t.name),
+                if is_new { gray(" (new)") } else { String::new() },
+                if ed.is_modified() || meta_changed { gray("  • unsaved") } else { String::new() }
+            );
+            let st = self.st();
+            let sc = render_editor(&mut ed, &st, &title, &gray(&t.description), HINTS,
+                "Write the template. Put {{prompt}} where your prompt should go; leave it out and your prompt is added at the end.");
+            draw(&sc)?;
+            for k in self.keys()? {
+                if k.is_ctrl('s') {
+                    store::save_template(&t.name, &t.description, &ed.text());
+                    self.reload_templates();
+                    self.set_status(format!("Saved template \"{}\"", t.name), false);
+                    return Ok(());
+                }
+                if k.k == K::Esc || k.is_ctrl('q') {
+                    if ed.is_modified() || meta_changed || is_new {
+                        if self.ask_yes_no("Unsaved changes", &format!("Close \"{}\" without saving?", t.name), false)? != Some(true) { break; }
+                    }
+                    return Ok(());
+                }
+                if k.is_ctrl('d') {
+                    if let Some(d) = self.ask_text("Description", "One line about what this template is for:", &t.description, false, "")? {
+                        t.description = d;
+                        meta_changed = true;
+                    }
+                    break;
+                }
+                if let Some(msg) = edit_key(&mut ed, &k) { self.set_status(msg, false); }
+            }
+        }
+    }
+
+    // ---- agents -------------------------------------------------------------------
+    fn open_agents(&mut self) -> io::Result<()> {
+        let mut st = LS { sel: self.db.agents.iter().position(|a| Some(&a.id) == self.cfg.default_agent.as_ref()).unwrap_or(0), scroll: 0 };
+        let mut found: HashMap<String, Option<PathBuf>> = HashMap::new();
+        loop {
+            let mut items = vec![];
+            let mut previews = vec![];
+            for a in &self.db.agents {
+                let at = found.entry(a.id.clone()).or_insert_with(|| agents::which(&a.command)).clone();
+                let detail = format!("{}{}", if at.is_some() { String::new() } else { red("not installed  ") }, gray(&format!("{}{}", a.command, if a.profile.is_some() { "  · own login" } else { "" })));
+                items.push(Item { label: a.label.clone(), tag: String::new(), detail }.tagged(Some(&a.id) == self.cfg.default_agent.as_ref()));
+                previews.push(agents::describe(a, at.as_deref()));
+            }
+            let spec = ListSpec {
+                title: "Agents".into(),
+                subtitle: Some("Coding agents promptpad can hand your prompt to. An agent can have its own login, so you can keep several Claude or Codex accounts side by side. ● = default.".into()),
+                items, previews: Some(previews), preview_title: "details",
+                hints: &[("Enter", "make default"), ("a", "add"), ("l", "log in"), ("i", "install"), ("r", "rename"), ("d", "remove"), ("Esc", "back")],
+                empty: "No agents yet. Press a to add one.",
+            };
+            let ev = self.list(&spec, &mut st)?;
+            let cur = self.db.agents.get(st.sel).cloned();
+            match ev {
+                LE::Cancel => return Ok(()),
+                LE::Select(i) => {
+                    let a = &self.db.agents[i];
+                    self.cfg.default_agent = Some(a.id.clone());
+                    let msg = format!("Default agent: {}", a.label);
+                    store::save_config(&self.cfg);
+                    self.set_status(msg, false);
+                }
+                LE::Key(k) => match (k.plain(), cur) {
+                    (Some('a'), _) => { self.add_agent()?; found.clear(); }
+                    (Some('l'), Some(a)) => { self.login_agent(&a)?; found.clear(); }
+                    (Some('i'), Some(a)) => { self.install_agent(&a, false)?; found.clear(); }
+                    (Some('r'), Some(a)) => {
+                        if let Some(name) = self.ask_text("Rename agent", "New display name:", &a.label, false, "")? {
+                            if !name.trim().is_empty() {
+                                if let Some(x) = self.db.agents.iter_mut().find(|x| x.id == a.id) { x.label = name.trim().into(); }
+                                store::save_agents(&self.db);
+                            }
+                        }
+                    }
+                    (Some('d'), Some(a)) => {
+                        let keep = if a.profile.is_some() { " Its login folder stays on disk in case you want it back." } else { "" };
+                        if self.ask_yes_no("Remove agent", &format!("Remove \"{}\" from promptpad?{keep}", a.label), false)? == Some(true) {
+                            self.db.agents.retain(|x| x.id != a.id);
+                            if self.cfg.default_agent.as_ref() == Some(&a.id) { self.cfg.default_agent = self.db.agents.first().map(|x| x.id.clone()); }
+                            store::save_agents(&self.db);
+                            store::save_config(&self.cfg);
+                            self.set_status(format!("Removed {}", a.label), false);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn install_agent(&mut self, a: &Agent, skip_confirm: bool) -> io::Result<()> {
+        let Some(cmd) = agents::install_cmd(a) else {
+            return self.show_message("Install", &format!("promptpad doesn't know how to install \"{}\". Install it yourself, make sure it is on your PATH, then come back.", a.command));
+        };
+        if !skip_confirm {
+            let found = agents::which(&a.command);
+            let q = match &found {
+                Some(p) => format!("\"{}\" is already installed at {}. Run the installer again anyway?\n\nThis runs:\n  {cmd}", a.command, p.display()),
+                None => format!("Install \"{}\"?\n\nThis runs:\n  {cmd}", a.command),
+            };
+            if self.ask_yes_no("Install", &q, found.is_none())? != Some(true) { return Ok(()); }
+        }
+        self.external(&format!("Running: {cmd}"), true, || agents::shell(&cmd))?;
+        Ok(())
+    }
+
+    fn login_agent(&mut self, a: &Agent) -> io::Result<()> {
+        if a.login_args.is_none() {
+            let msg = if a.kind == "claude-api" {
+                format!("{} uses an API key, so there is nothing to log in to. To change the key, remove this agent and add it again.", a.label)
+            } else {
+                format!("{} has no login step set up. If it needs one, log in with its own command.", a.label)
+            };
+            return self.show_message("Log in", &msg);
+        }
+        if agents::which(&a.command).is_none() {
+            if self.ask_yes_no("Not installed", &format!("\"{}\" isn't installed. Install it first?", a.command), true)? == Some(true) {
+                self.install_agent(a, true)?;
+            }
+            if agents::which(&a.command).is_none() { return Ok(()); }
+        }
+        let note = agents::login_note(a);
+        self.external(&note, true, || agents::login(a).map(|_| ()))?;
+        Ok(())
+    }
+
+    fn add_agent(&mut self) -> io::Result<()> {
+        let items = agents::PRESETS.iter().map(|p| Item::new(p.title, p.blurb)).collect();
+        let Some(pi) = self.ask_pick("Add agent", "What do you want to add? You can add the same kind more than once, for example two Claude subscriptions.", items)? else { return Ok(()) };
+        let p = &agents::PRESETS[pi];
+        let kind = p.kind;
+        let same = self.db.agents.iter().filter(|a| a.kind == kind || (p.profile_env.is_some() && a.command == p.command)).count();
+        let def_name = if same > 0 { format!("{} {}", p.label, same + 1) } else { p.label.to_string() };
+
+        let Some(label) = self.ask_text("Add agent", "Display name:", if kind == "custom" { "" } else { &def_name }, false, "")? else { return Ok(()) };
+        let label = if label.trim().is_empty() { def_name.clone() } else { label.trim().to_string() };
+        let base = { let s = slug(&label); if s.is_empty() { kind.to_string() } else { s } };
+        let mut id = base.clone();
+        let mut n = 2;
+        while self.db.agents.iter().any(|a| a.id == id) { id = format!("{base}-{n}"); n += 1; }
+        let mut o = NewAgent { label: label.clone(), ..Default::default() };
+
+        if kind == "custom" {
+            let Some(cmd) = self.ask_text("Custom agent", "Command to run (on your PATH, or a full path):", "", false, "Examples: aider, opencode, C:\\tools\\my-agent.exe")? else { return Ok(()) };
+            if cmd.trim().is_empty() { return Ok(()); }
+            o.command = Some(cmd.trim().into());
+            let Some(args) = self.ask_text("Custom agent", "Arguments. {prompt} becomes your prompt; {promptFile} becomes the path of a file that contains it.", "{prompt}", false, "")? else { return Ok(()) };
+            o.args = Some(agents::split_args(&args));
+            let Some(h) = self.ask_text("Custom agent", "Arguments for headless mode (run once and print). Leave empty if it has none.", "", false, "")? else { return Ok(()) };
+            o.headless = Some(if h.trim().is_empty() { vec![] } else { agents::split_args(&h) });
+        }
+
+        if kind == "claude-api" {
+            o.isolated = true;
+            let hint = format!("A key typed here is saved in plain text in {}.", store::paths().agents.display());
+            let Some(key) = self.ask_text("API key", "Anthropic API key (starts with sk-ant-). Leave empty to read ANTHROPIC_API_KEY from your environment each time.", "", true, &hint)? else { return Ok(()) };
+            let v = if key.trim().is_empty() { "${env:ANTHROPIC_API_KEY}".to_string() } else { key.trim().to_string() };
+            o.env.push(("ANTHROPIC_API_KEY".into(), v));
+        } else if p.profile_env.is_some() {
+            let q = format!("Give \"{label}\" its own login?\n\nYes: it gets its own account, separate from your other {} agents (use this for a second subscription).\nNo: it shares the login you already use when you run \"{}\" yourself.", p.label, p.command);
+            let Some(iso) = self.ask_yes_no("Separate login?", &q, same > 0)? else { return Ok(()) };
+            o.isolated = iso;
+        }
+
+        let a = agents::create(kind, &id, o);
+        self.db.agents.push(a.clone());
+        if self.agent().is_none() { self.cfg.default_agent = Some(a.id.clone()); }
+        store::save_agents(&self.db);
+        store::save_config(&self.cfg);
+        self.set_status(format!("Added {}", a.label), false);
+
+        if agents::which(&a.command).is_none() {
+            if let Some(cmd) = agents::install_cmd(&a) {
+                if self.ask_yes_no("Install", &format!("\"{}\" isn't installed yet. Install it now?\n\nThis runs:\n  {cmd}", a.command), true)? == Some(true) {
+                    self.install_agent(&a, true)?;
+                }
+            }
+        }
+        if a.login_args.is_some() && agents::which(&a.command).is_some() {
+            let extra = if a.profile.is_some() { " It has its own login, so you can use a different account here." } else { "" };
+            if self.ask_yes_no("Log in", &format!("Log in to {} now?{extra}", a.label), a.profile.is_some())? == Some(true) {
+                let note = agents::login_note(&a);
+                self.external(&note, true, || agents::login(&a).map(|_| ()))?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- projects -----------------------------------------------------------------
+    fn open_projects(&mut self) -> io::Result<()> {
+        let mut st = LS { sel: self.project.as_deref().and_then(|id| self.projects.iter().position(|p| p.id == id)).map(|i| i + 1).unwrap_or(0), scroll: 0 };
+        loop {
+            let mut items = vec![Item::new("Current folder", short_path(&cwd(), 70)).tagged(self.project.is_none())];
+            for p in &self.projects {
+                let detail = format!("{}{}", short_path(&p.path, 70), if is_dir(&p.path) { String::new() } else { red("  folder missing") });
+                items.push(Item { label: p.name.clone(), tag: String::new(), detail }.tagged(self.project.as_deref() == Some(p.id.as_str())));
+            }
+            let add_detail = if self.projects.is_empty() { "No projects yet. Add the folders you work in so you can switch between them." } else { "" };
+            items.push(Item { label: cyan("+ Add a folder…"), tag: " ".into(), detail: add_detail.into() });
+            let add_idx = items.len() - 1;
+            let spec = ListSpec {
+                title: "Projects".into(),
+                subtitle: Some("Agents start inside the selected project (●), so they work on the right code. Pick one, or add a folder.".into()),
+                items, previews: None, preview_title: "",
+                hints: &[("Enter", "select"), ("a", "add folder"), ("r", "rename"), ("d", "remove"), ("Esc", "back")],
+                empty: "",
+            };
+            let ev = self.list(&spec, &mut st)?;
+            let cur = if st.sel >= 1 && st.sel < add_idx { self.projects.get(st.sel - 1).cloned() } else { None };
+            match ev {
+                LE::Cancel => return Ok(()),
+                LE::Select(i) if i == add_idx => { self.add_project()?; }
+                LE::Select(0) => {
+                    self.set_project(None);
+                    self.set_status(format!("Using the current folder: {}", cwd()), false);
+                    return Ok(());
+                }
+                LE::Select(i) => {
+                    let p = self.projects[i - 1].clone();
+                    if !is_dir(&p.path) { self.set_status(format!("That folder doesn't exist anymore: {}", p.path), true); continue; }
+                    self.set_project(Some(p.id));
+                    self.set_status(format!("Project: {}", p.name), false);
+                    return Ok(());
+                }
+                LE::Key(k) => match (k.plain(), cur) {
+                    (Some('a'), _) => { self.add_project()?; }
+                    (Some('r'), Some(p)) => {
+                        if let Some(name) = self.ask_text("Rename project", "New name:", &p.name, false, "")? {
+                            if !name.trim().is_empty() {
+                                if let Some(x) = self.projects.iter_mut().find(|x| x.id == p.id) { x.name = name.trim().into(); }
+                                store::save_projects(&self.projects);
+                            }
+                        }
+                    }
+                    (Some('d'), Some(p)) => {
+                        let msg = format!("Remove \"{}\" from your projects? The folder itself is not touched.", p.name);
+                        if self.ask_yes_no("Remove project", &msg, false)? == Some(true) {
+                            self.projects.retain(|x| x.id != p.id);
+                            store::save_projects(&self.projects);
+                            if self.project.as_deref() == Some(p.id.as_str()) { self.set_project(None); }
+                            self.set_status(format!("Removed {}", p.name), false);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn add_project(&mut self) -> io::Result<()> {
+        let start = self.project_by(self.project.as_deref())
+            .filter(|p| is_dir(&p.path))
+            .and_then(|p| Path::new(&p.path).parent().map(|x| x.to_string_lossy().into_owned()))
+            .unwrap_or_else(cwd);
+        let Some(dir) = self.browse_folder(&start)? else { return Ok(()) };
+        if let Some(ex) = self.projects.iter().find(|p| same_path(&p.path, &dir)) {
+            let msg = format!("\"{}\" already points at that folder", ex.name);
+            self.set_status(msg, true);
+            return Ok(());
+        }
+        let def = Path::new(&dir).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| dir.clone());
+        let Some(name) = self.ask_text("Add project", &format!("Name for {dir}:"), &def, false, "")? else { return Ok(()) };
+        let name = if name.trim().is_empty() { def } else { name.trim().to_string() };
+        let base = { let s = slug(&name); if s.is_empty() { "project".to_string() } else { s } };
+        let mut id = base.clone();
+        let mut n = 2;
+        while self.projects.iter().any(|p| p.id == id) { id = format!("{base}-{n}"); n += 1; }
+        self.projects.push(Project { id: id.clone(), name: name.clone(), path: dir });
+        store::save_projects(&self.projects);
+        if self.ask_yes_no("Project added", &format!("Added \"{name}\". Switch to it now?"), true)? == Some(true) { self.set_project(Some(id)); }
+        self.set_status(format!("Added project {name}"), false);
+        Ok(())
+    }
+
+    /// A folder picker: arrows to move, Enter to open, Backspace to go up.
+    fn browse_folder(&mut self, start: &str) -> io::Result<Option<String>> {
+        // None = the list of drives (Windows).
+        let mut dir: Option<PathBuf> = Some(if is_dir(start) { std::path::absolute(start).unwrap_or_else(|_| start.into()) } else { store::home_dir() });
+        let mut st = LS::default();
+        let mut cache: Option<(Option<PathBuf>, Vec<(Item, Option<PathBuf>, u8)>)> = None;
+        loop {
+            if cache.as_ref().map(|c| c.0 != dir).unwrap_or(true) {
+                // kind: 0 = use this folder, 1 = up, 2 = folder, 3 = info
+                let mut entries: Vec<(Item, Option<PathBuf>, u8)> = vec![];
+                match &dir {
+                    None => for d in drives() { entries.push((Item::new(&d, ""), Some(PathBuf::from(&d)), 2)); },
+                    Some(d) => {
+                        entries.push((Item::new(green("✓ Use this folder"), d.to_string_lossy()), None, 0));
+                        entries.push((Item::new("..", "up one level"), None, 1));
+                        match std::fs::read_dir(d) {
+                            Ok(rd) => {
+                                let mut names: Vec<String> = rd.filter_map(|e| e.ok())
+                                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                                    .filter(|n| !n.starts_with('.') && !n.starts_with('$') && n != "node_modules")
+                                    .collect();
+                                names.sort_by_key(|a| a.to_lowercase());
+                                for (i, n) in names.iter().enumerate() {
+                                    let p = d.join(n);
+                                    let git = i < 400 && p.join(".git").exists();
+                                    let item = Item { label: format!("{n}{}", std::path::MAIN_SEPARATOR), tag: if git { magenta("git") } else { "   ".into() }, detail: String::new() };
+                                    entries.push((item, Some(p), 2));
+                                }
+                            }
+                            Err(e) => entries.push((Item::new(red("Can't open this folder"), e.to_string()), None, 3)),
+                        }
+                    }
+                }
+                cache = Some((dir.clone(), entries));
+                st = LS::default();
+            }
+            let entries = &cache.as_ref().unwrap().1;
+            let spec = ListSpec {
+                title: "Choose a folder".into(),
+                subtitle: Some(dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "Pick a drive".into())),
+                items: entries.iter().map(|e| e.0.clone()).collect(),
+                previews: None, preview_title: "",
+                hints: &[("Enter", "open / use"), ("→", "open"), ("← Bksp", "up"), ("t", "type a path"), ("~", "home"), ("Esc", "cancel")],
+                empty: "",
+            };
+            let ev = self.list(&spec, &mut st)?;
+            let sel = entries.get(st.sel).map(|e| (e.1.clone(), e.2));
+            let up = |d: &Option<PathBuf>| -> Option<Option<PathBuf>> {
+                let d = d.as_ref()?;
+                match d.parent() {
+                    Some(p) => Some(Some(p.to_path_buf())),
+                    None if cfg!(windows) => Some(None),
+                    None => None,
+                }
+            };
+            match ev {
+                LE::Cancel => return Ok(None),
+                LE::Select(i) => match entries[i].2 {
+                    0 => return Ok(dir.map(|d| d.to_string_lossy().into_owned())),
+                    1 => { if let Some(nd) = up(&dir) { dir = nd; } }
+                    2 => dir = entries[i].1.clone(),
+                    _ => {}
+                },
+                LE::Key(k) => match (&k.k, k.plain()) {
+                    (K::Backspace | K::Left, _) => { if let Some(nd) = up(&dir) { dir = nd; } }
+                    (K::Right, _) => { if let Some((Some(p), 2)) = sel { dir = Some(p); } }
+                    (_, Some('~')) => dir = Some(store::home_dir()),
+                    (_, Some('t')) => {
+                        let cur = dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                        if let Some(v) = self.ask_text("Folder path", "Type or paste the full path of a folder:", &cur, false, "")? {
+                            let v = expand_home(v.trim().trim_matches('"'));
+                            let p = std::path::absolute(&v).unwrap_or_else(|_| PathBuf::from(&v));
+                            if p.is_dir() { dir = Some(p); } else { self.set_status(format!("Not a folder: {}", p.display()), true); }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    // ---- history & help -------------------------------------------------------------
+    fn open_history(&mut self) -> io::Result<()> {
+        let mut hist = store::load_history(300);
+        hist.reverse();
+        let name_of = |id: &str| self.db.agents.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_else(|| id.to_string());
+        let items: Vec<Item> = hist.iter().map(|h| {
+            let folder = Path::new(&h.cwd).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let tpl = h.template.as_ref().map(|t| format!(" · {t}")).unwrap_or_default();
+            Item::new(first_line(&h.text).chars().take(60).collect::<String>(), format!("{} · {} · {folder}{tpl}", store::ago(h.ts), name_of(&h.agent)))
+        }).collect();
+        let spec = ListSpec {
+            title: "History".into(), subtitle: None, items,
+            previews: Some(hist.iter().map(|h| h.text.clone()).collect()), preview_title: "prompt",
+            hints: &[("Enter", "load into editor"), ("Esc", "back")], empty: "Nothing sent yet.",
+        };
+        let mut st = LS::default();
+        loop {
+            match self.list(&spec, &mut st)? {
+                LE::Cancel => return Ok(()),
+                LE::Select(i) => {
+                    let text = hist[i].text.clone();
+                    if !self.ed.is_empty() && self.ed.text() != text
+                        && self.ask_yes_no("Replace text?", "Replace what is in the editor with this prompt? Ctrl+Z undoes it.", true)? != Some(true) {
+                        continue;
+                    }
+                    self.ed.set_text(&text);
+                    return Ok(());
+                }
+                LE::Key(_) => {}
+            }
+        }
+    }
+
+    fn open_help(&mut self) -> io::Result<()> {
+        let p = store::paths();
+        let text = format!("WRITING
+  Enter                      new line. It never sends.
+  Ctrl+S  (or Alt+Enter)     review the final prompt, then Enter to launch
+  Ctrl+B                     bullet on / off for this line
+  Ctrl+L                     numbered item on / off
+  Ctrl+X                     checkbox on / off, and ticks [ ] / [x]
+  Tab / Shift+Tab            indent / outdent (list items nest)
+  Enter on an empty item     ends the list
+  Backspace after a bullet   removes the bullet
+  Alt+Up / Alt+Down          move the line up / down
+  Ctrl+Z / Ctrl+Y            undo / redo
+  Ctrl+K / Ctrl+U            delete to end / start of line
+  Ctrl+W, Ctrl+Backspace     delete the word before the cursor
+  Ctrl+Left / Ctrl+Right     jump by word
+  Ctrl+Shift+Backspace       clear everything (Ctrl+Z brings it back)
+                             also Ctrl+Shift+Delete or Ctrl+N
+  Pasting                    pasted line breaks never trigger anything
+
+SCREENS
+  Ctrl+P   projects       Ctrl+T   templates   Ctrl+G   agents
+  Ctrl+R   history        F1       this help   Ctrl+Q   quit (draft is kept)
+
+PROJECTS
+  Agents start inside the selected project's folder. Ctrl+P to switch or
+  add folders (a folder browser opens; t lets you paste a path). On the
+  send screen, p switches project for that send. promptpad picks the
+  project that contains the folder you start it from; started from your
+  home folder, it remembers the last project you used.
+
+TEMPLATES
+  The active template wraps every prompt. In a template, {{{{prompt}}}} is
+  replaced by your text, {{{{project}}}} by the project name, {{{{cwd}}}} by its
+  folder, {{{{date}}}} by today. Without {{{{prompt}}}}, your text is added
+  after the template.
+
+AGENTS
+  Interactive mode opens the agent in this terminal with your prompt, and
+  you come back to promptpad when you exit it. Headless mode runs it once
+  (claude -p, codex exec, gemini -p) and prints the answer.
+  Agents with their own login keep it in {}.
+
+FILES
+  {}", p.profiles.display(), p.root.display());
+        self.show_message("Help", &text)
+    }
+}

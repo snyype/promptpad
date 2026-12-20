@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>promptpad: a prompt editor where Enter never sends</title>
+  <meta name="description" content="pp is a terminal prompt editor for Claude Code, Codex and Gemini CLI. Enter adds a line; Ctrl+S sends. One-line install for Windows, macOS and Linux.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=Martian+Mono:wght@400;700&display=swap">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="site-head">
+      <a class="brand" href="./"><span class="brand-mark" aria-hidden="true">pp</span>promptpad</a>
+      <nav aria-label="Main">
+        <a href="#install">Install</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="changelog.html" id="version-link">Changelog</a>
+        <a href="https://github.com/snyype/promptpad">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1 class="buffer" aria-label="Enter adds a line. Ctrl+S sends.">
+          <span class="ln" data-n="1" aria-hidden="true">Enter adds a line.</span>
+          <span class="ln" data-n="2" aria-hidden="true">Ctrl+S sends.<span class="caret"></span></span>
+        </h1>
+        <div>
+          <p class="lede">pp is a prompt editor for Claude Code, Codex and Gemini CLI. Write the whole thought, see exactly what the agent will receive, then send it into the right project.</p>
+
+          <div class="install" id="hero-install">
+            <div class="os-tabs" role="tablist" aria-label="Your system">
+              <button role="tab" aria-selected="true" data-os="unix" id="tab-unix">macOS &amp; Linux</button>
+              <button role="tab" aria-selected="false" data-os="windows" id="tab-windows">Windows</button>
+            </div>
+            <div class="cmd" data-os="unix" role="tabpanel">
+              <code id="install-cmd">curl -fsSL https://snyype.github.io/promptpad/install.sh | sh</code>
+              <button class="copy" type="button" data-copy="#install-cmd">Copy</button>
+            </div>
+            <p class="install-note">Installs to <code>~/.promptpad/bin</code> and adds it to your PATH. Then run <code>pp</code>.</p>
+          </div>
+        </div>
+
+        <div class="term" aria-label="Interactive demo of the pp editor">
+          <div class="term-bar"><span><b>promptpad</b> &nbsp;Claude Code, think-first</span><span>my-app</span></div>
+          <div class="term-body">
+            <pre class="gutter" id="gutter" aria-hidden="true">1</pre>
+            <textarea id="demo" spellcheck="false" wrap="off" aria-label="Demo prompt. Enter adds a line, Ctrl+S sends.">Fix the flaky login test:
+- check the session timeout
+- </textarea>
+          </div>
+          <div class="term-status quiet" id="demo-status" role="status">Press Enter. Nothing is sent until Ctrl+S.</div>
+          <div class="term-keys">
+            <span><b>^S</b>send</span><span><b>^B</b>bullet</span><span><b>Tab</b>indent</span><span><b>^Z</b>undo</span>
+            <button type="button" id="demo-send">Send</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="features" aria-labelledby="features-title">
+        <h2 id="features-title">What it does</h2>
+        <p class="intro">Coding agents send your prompt the moment you press Enter. pp gives you a real editor first, then hands the finished prompt to the agent in the folder you choose.</p>
+        <dl class="features">
+          <div><dt>Lists that keep going</dt><dd>Enter continues bullets, numbers and checkboxes. Enter on an empty item ends the list, and Tab nests it.</dd></div>
+          <div><dt>See it before it's sent</dt><dd>Ctrl+S shows the exact text the agent will receive, template included, plus the agent and the folder it will run in.</dd></div>
+          <div><dt>Templates you own</dt><dd>Starts with think-first, plan-only, bug-hunt and review, which tell the agent to think, pick the right skills, and check its work. They're plain Markdown files you can edit.</dd></div>
+          <div><dt>Every agent, every account</dt><dd>Claude Code with a subscription or an API key, Codex, Gemini CLI, or any command. Give an agent its own login to keep two subscriptions side by side.</dd></div>
+          <div><dt>Projects</dt><dd>Save the folders you work in and switch with Ctrl+P. The agent starts inside the project you picked, not wherever your terminal happens to be.</dd></div>
+          <div><dt>Nothing gets lost</dt><dd>Your draft is saved as you type, every send goes into history, and Ctrl+Z undoes anything, including clearing everything with Ctrl+Shift+Backspace.</dd></div>
+          <div><dt>Pastes stay pastes</dt><dd>Paste a stack trace or a spec and its line breaks stay line breaks. Nothing in a paste can trigger a send.</dd></div>
+          <div><dt>Updates itself</dt><dd><code>pp update</code> downloads the latest release for your system, checks its checksum, and links you to what changed.</dd></div>
+        </dl>
+      </section>
+
+      <section class="section" id="benchmarks" aria-labelledby="bench-title">
+        <h2 id="bench-title">Small and fast</h2>
+        <p class="intro">pp is a single Rust binary with no runtime to install. Here it is next to promptpad's first version, which was written in Node.js.</p>
+        <div class="legend" aria-hidden="true">
+          <span><i class="swatch pp"></i>pp (Rust)</span>
+          <span><i class="swatch node"></i>Node.js version</span>
+        </div>
+        <div class="bench-grid">
+          <figure class="metric" style="margin:0">
+            <h3>Start and exit</h3>
+            <p class="what"><code>pp --version</code>, median time</p>
+            <div class="bar-row" tabindex="0" aria-label="pp: 21 milliseconds"><span class="who">pp</span><span class="track"><span class="bar pp" style="width:5.8%"></span><span class="val">21 ms</span></span><span class="tip">pp: 21.4 ms median, 16.8 ms fastest</span></div>
+            <div class="bar-row" tabindex="0" aria-label="Node.js version: 288 milliseconds"><span class="who">Node.js</span><span class="track"><span class="bar" style="width:78%"></span><span class="val">288 ms</span></span><span class="tip">Node.js: 287.7 ms median, 207.3 ms fastest</span></div>
+            <p class="times">13× faster</p>
+          </figure>
+          <figure class="metric" style="margin:0">
+            <h3>Read config and find agents</h3>
+            <p class="what"><code>pp agents</code>, median time</p>
+            <div class="bar-row" tabindex="0" aria-label="pp: 72 milliseconds"><span class="who">pp</span><span class="track"><span class="bar pp" style="width:23.4%"></span><span class="val">72 ms</span></span><span class="tip">pp: 71.5 ms median, 44.4 ms fastest</span></div>
+            <div class="bar-row" tabindex="0" aria-label="Node.js version: 238 milliseconds"><span class="who">Node.js</span><span class="track"><span class="bar" style="width:78%"></span><span class="val">238 ms</span></span><span class="tip">Node.js: 237.9 ms median, 234.5 ms fastest</span></div>
+            <p class="times">3.3× faster</p>
+          </figure>
+          <figure class="metric" style="margin:0">
+            <h3>Memory with the editor open</h3>
+            <p class="what">Working set while idle</p>
+            <div class="bar-row" tabindex="0" aria-label="pp: 6.7 megabytes"><span class="who">pp</span><span class="track"><span class="bar pp" style="width:15.3%"></span><span class="val">6.7 MB</span></span><span class="tip">pp: 6.7 MB</span></div>
+            <div class="bar-row" tabindex="0" aria-label="Node.js version: 34.1 megabytes"><span class="who">Node.js</span><span class="track"><span class="bar" style="width:78%"></span><span class="val">34.1 MB</span></span><span class="tip">Node.js: 34.1 MB</span></div>
+            <p class="times">5× less memory</p>
+          </figure>
+          <figure class="metric" style="margin:0">
+            <h3>Size on disk</h3>
+            <p class="what">The binary, or the Node.js runtime it needs</p>
+            <div class="bar-row" tabindex="0" aria-label="pp: 1.5 megabytes"><span class="who">pp</span><span class="track"><span class="bar pp" style="width:1.9%"></span><span class="val">1.5 MB</span></span><span class="tip">pp.exe: 1.5 MB</span></div>
+            <div class="bar-row" tabindex="0" aria-label="Node.js runtime: 62.2 megabytes"><span class="who">Node.js</span><span class="track"><span class="bar" style="width:78%"></span><span class="val">62.2 MB</span></span><span class="tip">node.exe: 62.2 MB, before promptpad's own files</span></div>
+            <p class="times">41× smaller</p>
+          </figure>
+        </div>
+        <p class="method">Measured on a Windows 11 laptop with 8 GB of RAM: median of 30 runs after one warm-up, timed from PowerShell, so each number includes starting a process. Memory is the working set three seconds after opening the editor. Run <a href="https://github.com/snyype/promptpad/blob/main/bench/bench.ps1">bench/bench.ps1</a> to measure your own machine.</p>
+        <details class="table-view">
+          <summary>Show the numbers as a table</summary>
+          <table>
+            <thead><tr><th scope="col">Measure</th><th scope="col">pp (Rust)</th><th scope="col">Node.js version</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">pp --version, median</th><td>21.4 ms</td><td>287.7 ms</td></tr>
+              <tr><th scope="row">pp agents, median</th><td>71.5 ms</td><td>237.9 ms</td></tr>
+              <tr><th scope="row">Idle memory</th><td>6.7 MB</td><td>34.1 MB</td></tr>
+              <tr><th scope="row">Size on disk</th><td>1.5 MB</td><td>62.2 MB</td></tr>
+            </tbody>
+          </table>
+        </details>
+      </section>
+
+      <section class="section" id="install" aria-labelledby="install-title">
+        <h2 id="install-title">Install</h2>
+        <p class="intro">Each installer finds the right build for your system, checks its SHA-256 checksum, puts <code>pp</code> in <code>~/.promptpad/bin</code>, and adds that folder to your PATH.</p>
+        <div class="ways">
+          <div>
+            <h3>macOS and Linux</h3>
+            <pre><code>curl -fsSL https://snyype.github.io/promptpad/install.sh | sh</code></pre>
+            <p>Intel and Apple silicon Macs, x86_64 and ARM64 Linux.</p>
+          </div>
+          <div>
+            <h3>Windows</h3>
+            <pre><code>irm https://snyype.github.io/promptpad/install.ps1 | iex</code></pre>
+            <p>Run it in PowerShell. x86_64 and ARM64.</p>
+          </div>
+          <div>
+            <h3>From source</h3>
+            <pre><code>cargo install --git https://github.com/snyype/promptpad</code></pre>
+            <p>Or download a build from the <a href="https://github.com/snyype/promptpad/releases">releases page</a>.</p>
+          </div>
+        </div>
+        <p class="method">Already installed? Run <code>pp update</code>. It installs the newest release and shows you the <a href="changelog.html">changelog</a> for it.</p>
+      </section>
+    </main>
+
+    <footer class="site-foot">
+      <p>promptpad is MIT licensed. Source, issues and releases are on <a href="https://github.com/snyype/promptpad">GitHub</a>.</p>
+    </footer>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

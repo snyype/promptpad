@@ -1,0 +1,176 @@
+//! `pp update`: fetch the latest GitHub release for this platform, verify its
+//! SHA-256, and replace the running binary. Downloads go through the system
+//! `curl` (built into Windows 10+, macOS and most Linux), which keeps TLS out of
+//! the binary.
+
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const REPO: &str = "snyype/promptpad";
+pub const SITE: &str = "https://snyype.github.io/promptpad";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn changelog_url(version: &str) -> String { format!("{SITE}/changelog.html#v{version}") }
+
+/// The release asset built for this OS and CPU (see .github/workflows/release.yml).
+fn asset_name() -> Option<&'static str> {
+    Some(match (env::consts::OS, env::consts::ARCH) {
+        ("windows", "x86_64") => "pp-x86_64-pc-windows-msvc.zip",
+        ("windows", "aarch64") => "pp-aarch64-pc-windows-msvc.zip",
+        ("linux", "x86_64") => "pp-x86_64-unknown-linux-musl.tar.gz",
+        ("linux", "aarch64") => "pp-aarch64-unknown-linux-musl.tar.gz",
+        ("macos", "x86_64") => "pp-x86_64-apple-darwin.tar.gz",
+        ("macos", "aarch64") => "pp-aarch64-apple-darwin.tar.gz",
+        _ => return None,
+    })
+}
+
+fn curl(args: &[&str]) -> io::Result<Vec<u8>> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--retry", "2", "-H", "User-Agent: promptpad-updater"])
+        .args(args)
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("couldn't run curl ({e}). Install curl, or download pp from https://github.com/{REPO}/releases")))?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("download failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(out.stdout)
+}
+
+fn parse_version(v: &str) -> (u64, u64, u64) {
+    let mut it = v.trim().trim_start_matches('v').split(['.', '-']).map(|p| p.parse::<u64>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+}
+
+pub fn is_newer(latest: &str, current: &str) -> bool { parse_version(latest) > parse_version(current) }
+
+/// The tag at the end of a ".../releases/tag/<tag>" URL.
+fn tag_from_url(url: &str) -> Option<String> {
+    let tag = url.trim().split("/releases/tag/").nth(1)?.split(['?', '#']).next()?.trim_end_matches('/');
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// Follows github.com/<repo>/releases/latest, which redirects to the newest
+/// release's page. Unlike api.github.com this isn't rate-limited per IP.
+fn latest_tag() -> io::Result<String> {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let url = curl(&["-I", "-o", null, "-w", "%{url_effective}", &format!("https://github.com/{REPO}/releases/latest")])?;
+    tag_from_url(&String::from_utf8_lossy(&url)).ok_or_else(|| io::Error::other("no release found on GitHub yet"))
+}
+
+fn sha256_hex(p: &Path) -> io::Result<String> {
+    let bytes = fs::read(p)?;
+    Ok(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Swap `new_bin` in for the running executable.
+fn replace_exe(new_bin: &Path) -> io::Result<PathBuf> {
+    let exe = env::current_exe()?.canonicalize()?;
+    let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\"));
+    let dir = exe.parent().ok_or_else(|| io::Error::other("can't find pp's folder"))?;
+    if cfg!(windows) {
+        // A running .exe can't be overwritten, but it can be renamed.
+        let old = dir.join("pp.old.exe");
+        let _ = fs::remove_file(&old);
+        fs::rename(&exe, &old)?;
+        if let Err(e) = fs::copy(new_bin, &exe) {
+            let _ = fs::rename(&old, &exe);
+            return Err(e);
+        }
+    } else {
+        let tmp = dir.join(".pp.new");
+        fs::copy(new_bin, &tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::rename(&tmp, &exe)?;
+    }
+    Ok(exe)
+}
+
+/// Remove the previous binary left behind by an update on Windows.
+pub fn cleanup_old() {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() { let _ = fs::remove_file(dir.join("pp.old.exe")); }
+    }
+}
+
+pub fn run(check_only: bool) -> io::Result<()> {
+    println!("Checking for a newer pp…");
+    let tag = latest_tag()?;
+    let latest = tag.trim_start_matches('v').to_string();
+    if !is_newer(&latest, VERSION) {
+        println!("pp {VERSION} is the latest version.");
+        return Ok(());
+    }
+    if check_only {
+        println!("pp {latest} is available (you have {VERSION}). Run `pp update` to install it.");
+        println!("What's new: {}", changelog_url(&latest));
+        return Ok(());
+    }
+    let asset = asset_name().ok_or_else(|| {
+        io::Error::other(format!("there is no prebuilt pp for this system. Build it with: cargo install --git https://github.com/{REPO}"))
+    })?;
+
+    let tmp = env::temp_dir().join(format!("pp-update-{}", std::process::id()));
+    fs::create_dir_all(&tmp)?;
+    let result = (|| -> io::Result<PathBuf> {
+        let base = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
+        let archive = tmp.join(asset);
+        let archive_s = archive.to_string_lossy().into_owned();
+        println!("Downloading pp {latest} ({asset})…");
+        curl(&["-o", &archive_s, &base])?;
+        let sums = String::from_utf8_lossy(&curl(&[&format!("{base}.sha256")])?).to_string();
+        let expected = sums.split_whitespace().next().unwrap_or("").to_lowercase();
+        let actual = sha256_hex(&archive)?;
+        if expected.len() != 64 || expected != actual {
+            return Err(io::Error::other("the download's checksum doesn't match, so nothing was installed. Try again later."));
+        }
+        // bsdtar ships with Windows 10+ and reads .zip as well as .tar.gz.
+        let status = Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(&tmp).status()?;
+        if !status.success() { return Err(io::Error::other("couldn't unpack the download")); }
+        let bin = tmp.join(if cfg!(windows) { "pp.exe" } else { "pp" });
+        if !bin.is_file() { return Err(io::Error::other("the download didn't contain pp")); }
+        replace_exe(&bin).map_err(|e| io::Error::new(e.kind(), format!("couldn't replace pp ({e}). If it is installed in a protected folder, run the update from an elevated terminal.")))
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    let exe = result?;
+
+    let out = Command::new(&exe).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    println!("\nUpdated pp {VERSION} → {}.", if out.is_empty() { latest.clone() } else { out });
+    println!("See what's new: {}", changelog_url(&latest));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn version_compare() {
+        assert!(is_newer("v1.0.1", "1.0.0"));
+        assert!(is_newer("1.10.0", "1.9.9"));
+        assert!(!is_newer("v1.0.0", "1.0.0"));
+        assert!(!is_newer("0.9.0", "1.0.0"));
+    }
+    #[test]
+    fn every_supported_platform_has_an_asset() {
+        assert!(asset_name().is_some());
+    }
+    #[test]
+    fn tag_from_redirect() {
+        assert_eq!(tag_from_url("https://github.com/snyype/promptpad/releases/tag/v1.0.0\n").as_deref(), Some("v1.0.0"));
+        assert_eq!(tag_from_url("https://github.com/snyype/promptpad/releases/tag/v2.1.0/").as_deref(), Some("v2.1.0"));
+        // No release yet: GitHub sends you to the releases list instead.
+        assert_eq!(tag_from_url("https://github.com/snyype/promptpad/releases"), None);
+    }
+    #[test]
+    fn changelog_link() {
+        assert_eq!(changelog_url("1.0.0"), "https://snyype.github.io/promptpad/changelog.html#v1.0.0");
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "machine": "Windows 11 laptop, 8 GB RAM",
+  "date": "2026-12-20",
+  "method": "bench/bench.ps1, median of 30 runs after one warm-up, timed from PowerShell",
+  "pp": { "version_ms": { "median": 21.4, "min": 16.8 }, "agents_ms": { "median": 71.5, "min": 44.4 }, "idle_memory_mb": 6.7, "size_mb": 1.5 },
+  "node_prototype": { "version_ms": { "median": 287.7, "min": 207.3 }, "agents_ms": { "median": 237.9, "min": 234.5 }, "idle_memory_mb": 34.1, "runtime_size_mb": 62.16 }
+}

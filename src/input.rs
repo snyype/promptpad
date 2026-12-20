@@ -1,0 +1,171 @@
+//! Keyboard input: crossterm events mapped to simple keys, with paste detection.
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::io;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum K {
+    Char(char),
+    Paste(String),
+    Enter,
+    Tab,
+    BackTab,
+    Backspace,
+    Delete,
+    Esc,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    F(u8),
+    /// Something happened (e.g. a resize) that only needs a redraw.
+    Redraw,
+}
+
+#[derive(Clone, Debug)]
+pub struct Key {
+    pub k: K,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Key {
+    pub fn new(k: K) -> Self { Key { k, ctrl: false, alt: false, shift: false } }
+    /// Ctrl+Shift+Backspace (reported natively by the Windows console API and
+    /// by CSI-u terminals) or Ctrl+Shift+Delete.
+    pub fn is_clear_all(&self) -> bool { self.ctrl && self.shift && matches!(self.k, K::Backspace | K::Delete) }
+    pub fn is_ctrl(&self, c: char) -> bool { self.ctrl && !self.alt && self.k == K::Char(c) }
+    pub fn plain(&self) -> Option<char> {
+        match self.k { K::Char(c) if !self.ctrl && !self.alt => Some(c), _ => None }
+    }
+}
+
+fn map_key(ke: KeyEvent) -> Option<Key> {
+    if ke.kind == KeyEventKind::Release { return None; }
+    let m = ke.modifiers;
+    let mut ctrl = m.contains(KeyModifiers::CONTROL);
+    let mut alt = m.contains(KeyModifiers::ALT);
+    let shift = m.contains(KeyModifiers::SHIFT);
+    let k = match ke.code {
+        KeyCode::Char(c) => {
+            if ctrl && alt {
+                // AltGr on Windows arrives as Ctrl+Alt: it is a typed character.
+                ctrl = false;
+                alt = false;
+                K::Char(c)
+            } else if ctrl {
+                let lc = c.to_ascii_lowercase();
+                if lc == 'h' { K::Backspace } else { K::Char(lc) }
+            } else {
+                K::Char(c)
+            }
+        }
+        KeyCode::Enter => K::Enter,
+        KeyCode::Tab => if shift { K::BackTab } else { K::Tab },
+        KeyCode::BackTab => K::BackTab,
+        KeyCode::Backspace => K::Backspace,
+        KeyCode::Delete => K::Delete,
+        KeyCode::Esc => K::Esc,
+        KeyCode::Up => K::Up,
+        KeyCode::Down => K::Down,
+        KeyCode::Left => K::Left,
+        KeyCode::Right => K::Right,
+        KeyCode::Home => K::Home,
+        KeyCode::End => K::End,
+        KeyCode::PageUp => K::PageUp,
+        KeyCode::PageDown => K::PageDown,
+        KeyCode::F(n) => K::F(n),
+        _ => return None,
+    };
+    Some(Key { k, ctrl, alt, shift })
+}
+
+fn map(ev: Event) -> Option<Key> {
+    match ev {
+        Event::Key(ke) => map_key(ke),
+        Event::Paste(s) => Some(Key::new(K::Paste(s))),
+        Event::Resize(..) => Some(Key::new(K::Redraw)),
+        _ => None,
+    }
+}
+
+fn is_text(k: &Key) -> bool { !k.ctrl && !k.alt && matches!(k.k, K::Char(_) | K::Enter | K::Tab) }
+
+/// On Windows a paste arrives as a burst of ordinary key events. Nobody types
+/// three keys within a few milliseconds, so a burst like that is a paste:
+/// its Enters become plain line breaks and never trigger anything.
+pub fn coalesce(evs: Vec<Key>) -> Vec<Key> {
+    if evs.iter().filter(|k| is_text(k)).count() < 3 { return evs; }
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    for k in evs {
+        if is_text(&k) {
+            match k.k {
+                K::Char(c) => buf.push(c),
+                K::Enter => buf.push('\n'),
+                K::Tab => buf.push('\t'),
+                _ => {}
+            }
+        } else {
+            if !buf.is_empty() { out.push(Key::new(K::Paste(std::mem::take(&mut buf)))); }
+            out.push(k);
+        }
+    }
+    if !buf.is_empty() { out.push(Key::new(K::Paste(buf))); }
+    out
+}
+
+/// Wait up to `timeout` for input; returns every key available right now.
+pub fn read_keys(timeout: Duration) -> io::Result<Vec<Key>> {
+    if !event::poll(timeout)? { return Ok(vec![]); }
+    let mut evs = Vec::new();
+    loop {
+        if let Some(k) = map(event::read()?) { evs.push(k); }
+        if evs.len() > 500_000 || !event::poll(Duration::from_millis(3))? { break; }
+    }
+    Ok(coalesce(evs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ch(c: char) -> Key { Key::new(K::Char(c)) }
+    #[test]
+    fn bursts_become_pastes() {
+        let out = coalesce(vec![ch('a'), Key::new(K::Enter), ch('b')]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].k, K::Paste("a\nb".into()));
+    }
+    #[test]
+    fn single_keys_stay_keys() {
+        let out = coalesce(vec![ch('a'), Key::new(K::Enter)]);
+        assert_eq!(out.len(), 2);
+    }
+    #[test]
+    fn ctrl_keys_split_a_burst() {
+        let mut s = ch('s'); s.ctrl = true;
+        let out = coalesce(vec![ch('a'), ch('b'), ch('c'), s]);
+        assert_eq!(out.len(), 2);
+        assert!(out[1].is_ctrl('s'));
+    }
+    #[test]
+    fn clear_all_detection() {
+        let k = map_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL | KeyModifiers::SHIFT)).unwrap();
+        assert!(k.is_clear_all());
+        let k = map_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL | KeyModifiers::SHIFT)).unwrap();
+        assert!(k.is_clear_all());
+        let k = map_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)).unwrap();
+        assert!(!k.is_clear_all());
+    }
+    #[test]
+    fn altgr_types_a_character() {
+        let k = map_key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT)).unwrap();
+        assert_eq!(k.plain(), Some('@'));
+    }
+}

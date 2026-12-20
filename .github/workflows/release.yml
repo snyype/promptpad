@@ -1,0 +1,121 @@
+# Builds pp for every supported platform when a version tag (v1.2.3) is pushed,
+# and publishes them to a GitHub Release with SHA-256 checksums. The install
+# scripts and `pp update` download from the latest release.
+#
+# To release: bump `version` in Cargo.toml, add a "## [x.y.z] - date" section to
+# CHANGELOG.md, commit, then:  git tag vX.Y.Z && git push origin vX.Y.Z
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # test: the runner's CPU can run this target's test binary.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, test: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, test: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, test: false }
+          - { target: aarch64-apple-darwin, os: macos-latest, test: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, test: true }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, test: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $v in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Test
+        if: matrix.test
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          cd "target/${{ matrix.target }}/release"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            name="pp-${{ matrix.target }}.zip"
+            7z a -tzip "$name" pp.exe > /dev/null
+          else
+            name="pp-${{ matrix.target }}.tar.gz"
+            tar -czf "$name" pp
+          fi
+          if command -v sha256sum > /dev/null; then sha256sum "$name" > "$name.sha256"; else shasum -a 256 "$name" > "$name.sha256"; fi
+          cat "$name.sha256"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          mv "$name" "$name.sha256" "$GITHUB_WORKSPACE/dist/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    # Publish whatever built, so one broken platform doesn't block the others.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" 'index($0, "## [" v "]") == 1 { on = 1; next } /^## \[/ { on = 0 } on' CHANGELOG.md > notes.md
+          {
+            echo ""
+            echo "**Install:** \`curl -fsSL https://snyype.github.io/promptpad/install.sh | sh\` (macOS, Linux) or \`irm https://snyype.github.io/promptpad/install.ps1 | iex\` (Windows)."
+            echo ""
+            echo "**Already installed?** Run \`pp update\`."
+            echo ""
+            echo "Changelog: https://snyype.github.io/promptpad/changelog.html#v$v"
+          } >> notes.md
+          cat notes.md
+          ls -l dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # The tag was pushed again: refresh the notes and replace the builds.
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "promptpad $GITHUB_REF_NAME" \
+              --notes-file notes.md \
+              --verify-tag
+          fi
