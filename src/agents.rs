@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(g.profile, None, "gemini has no profile support");
     }
     #[test]
-    fn agents_json_from_node_version_parses() {
+    fn agents_json_from_older_versions_parses() {
         let s = r#"{"agents":[{"id":"claude","kind":"claude","label":"Claude Code","command":"claude","args":["{prompt}"],"headlessArgs":["-p","{prompt}"],"loginArgs":[],"env":{}}]}"#;
         let db: AgentsDb = serde_json::from_str(s).unwrap();
         assert_eq!(db.agents[0].headless_args, vec!["-p", "{prompt}"]);

@@ -1,8 +1,8 @@
-# Benchmarks pp (Rust) against the original Node prototype on Windows.
-# Usage: pwsh bench/bench.ps1 -Pp path\to\pp.exe -NodeScript path\to\promptpad\bin\promptpad.js
+# Measures promptpad on Windows: start-up time, idle memory and size.
+# Usage: pwsh bench/bench.ps1 [-Pp path\to\promptpad.exe] [-Runs 30]
+# The published comparison with the earlier Node.js version is in results-windows.json.
 param(
-  [string]$Pp = "pp.exe",
-  [string]$NodeScript = "",
+  [string]$Pp = "promptpad.exe",
   [int]$Runs = 30
 )
 $ErrorActionPreference = "Stop"
@@ -35,14 +35,6 @@ $r.rust_version = Time-Command { & $ppPath --version }
 $r.rust_agents  = Time-Command { & $ppPath agents }
 $r.rust_memory_mb = Idle-Memory $ppPath ""
 $r.rust_size_mb = [math]::Round((Get-Item $ppPath).Length / 1MB, 2)
-
-if ($NodeScript) {
-  $node = (Get-Command node).Source
-  $r.node_version = Time-Command { & $node $NodeScript --version }
-  $r.node_agents  = Time-Command { & $node $NodeScript agents }
-  $r.node_memory_mb = Idle-Memory $node "`"$NodeScript`""
-  $r.node_size_mb = [math]::Round((Get-Item $node).Length / 1MB, 2)
-}
 
 Remove-Item -Recurse -Force $tmp
 $r | ConvertTo-Json

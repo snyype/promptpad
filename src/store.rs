@@ -1,5 +1,5 @@
 //! Everything promptpad keeps on disk lives in ~/.promptpad (or $PROMPTPAD_HOME).
-//! The file formats match the original Node version, so data carries over.
+//! The file formats are stable across versions, so data always carries over.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(date_of(1_798_000_000_000), "2026-12-23");
     }
     #[test]
-    fn config_reads_node_format() {
+    fn config_reads_older_format() {
         let c: Config = serde_json::from_str(r#"{"defaultAgent":"claude","activeTemplate":null,"mode":"headless"}"#).unwrap();
         assert_eq!(c.default_agent.as_deref(), Some("claude"));
         assert_eq!(c.active_template, None);
