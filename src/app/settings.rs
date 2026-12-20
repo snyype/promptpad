@@ -72,7 +72,7 @@ impl App {
                 let a = Access::parse(&self.cfg.access);
                 ("Access", a.label().into(), if self.cfg.mode == "inside" { String::new() } else { "applies when mode is inside promptpad".into() })
             }
-            Row::Template => ("Template", self.cfg.active_template.clone().unwrap_or_else(|| "none".into()), format!("{} available", self.templates.len())),
+            Row::Template => ("Promptlate", self.cfg.active_template.clone().unwrap_or_else(|| "none".into()), format!("{} available", self.templates.len())),
             Row::Project => ("Project", self.project_by(self.project.as_deref()).map(|p| p.name.clone()).unwrap_or_else(|| "current folder".into()),
                 if self.projects.is_empty() { "add folders with Ctrl+P".into() } else { format!("{} saved", self.projects.len()) }),
         }
@@ -87,7 +87,7 @@ impl App {
                 let warn = if a == Access::Full { " Only use this in projects where you trust the agent to run anything." } else { "" };
                 format!("What an agent running inside promptpad may do: {}.{warn} You can also change it during a chat with Ctrl+O.", a.blurb())
             }
-            Row::Template => "The template wrapped around your prompt when you send. Create and edit templates in Ctrl+T.".into(),
+            Row::Template => "The promptlate wrapped around your prompt when you send. Create and edit promptlates in Ctrl+T.".into(),
             Row::Project => "The folder the agent starts in. Save folders as projects with Ctrl+P.".into(),
         }
     }

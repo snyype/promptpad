@@ -9,9 +9,14 @@ use crate::store::{self, Agent, AgentsDb, Config, HistoryEntry, Project, Templat
 use crate::style::*;
 use crate::term;
 use crate::session::{self, Access};
+use crate::skills;
+use crate::sessions;
 
 mod chat;
 mod settings;
+mod more;
+mod slash;
+use more::Nav;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +30,8 @@ type Hints = &'static [(&'static str, &'static str)];
 
 pub struct Opts {
     pub agent: Option<String>,
+    /// Open the sessions list first (`promptpad sessions`).
+    pub sessions: bool,
     pub template: Option<String>,
     pub project: Option<String>,
     pub text: Option<String>,
@@ -56,6 +63,12 @@ fn expand_home(p: &str) -> String {
 }
 fn first_line(t: &str) -> String { t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string() }
 fn rule(w: usize) -> String { gray(&"─".repeat(w)) }
+
+/// The tab row of the Projects screen: Projects | Stacks | Skills.
+fn project_tabs(active: usize) -> String {
+    let tab = |s: &str, on: bool| if on { inv(&format!(" {s} ")) } else { gray(&format!(" {s} ")) };
+    format!("{} {} {}", tab("Projects", active == 0), tab("Stacks", active == 1), tab("Skills", active == 2))
+}
 
 fn header(title: &str, right: &str, w: usize) -> String {
     join_lr(&format!("{} {title}", inv(&bold(" promptpad "))), right, w, ' ')
@@ -218,6 +231,12 @@ pub struct App {
     templates: Vec<Template>,
     projects: Vec<Project>,
     project: Option<String>,
+    /// The active stack of the active project, by id.
+    stack: Option<String>,
+    /// This run's session folder name, created when the first prompt is sent.
+    session: Option<String>,
+    open_sessions_first: bool,
+    menu: slash::Menu,
     ed: Editor,
     status: Option<(String, bool, Instant)>,
     last_save: Instant,
@@ -245,8 +264,9 @@ impl App {
         }
         let projects = store::load_projects();
         let text = o.text.clone().unwrap_or_else(store::load_draft);
-        let mut app = App { cfg, db, templates, projects, project: None, ed: Editor::new(&text), status: None, last_save: Instant::now() };
+        let mut app = App { cfg, db, templates, projects, project: None, stack: None, session: None, open_sessions_first: o.sessions, menu: slash::Menu::default(), ed: Editor::new(&text), status: None, last_save: Instant::now() };
         app.project = app.start_project(o.project.as_deref());
+        app.stack = app.start_stack();
         if o.project.is_some() && app.project.is_none() {
             app.set_status(format!("No project called \"{}\". Using the current folder.", o.project.unwrap()), true);
         }
@@ -255,7 +275,9 @@ impl App {
 
     pub fn run(mut self) -> io::Result<()> {
         term::enter()?;
-        let r = self.main_loop();
+        // Have Claude's command list ready for the first "/".
+        if let Some(a) = self.agent().cloned() { slash::refresh_in_background(&a, Path::new(&self.work_dir(self.project.as_deref()))); }
+        let r = (|| { if self.open_sessions_first { self.open_sessions()?; } self.main_loop() })();
         self.save_draft();
         term::leave();
         if r.is_ok() && !self.ed.is_empty() {
@@ -291,7 +313,21 @@ impl App {
     fn agent(&self) -> Option<&Agent> { self.db.agents.iter().find(|a| Some(&a.id) == self.cfg.default_agent.as_ref()) }
     fn template(&self, name: Option<&str>) -> Option<&Template> { name.and_then(|n| self.templates.iter().find(|t| t.name == n)) }
     fn project_by(&self, id: Option<&str>) -> Option<&Project> { id.and_then(|i| self.projects.iter().find(|p| p.id == i)) }
-    fn work_dir(&self, id: Option<&str>) -> String { self.project_by(id).map(|p| p.path.clone()).unwrap_or_else(cwd) }
+    /// The folder an agent starts in: the stack's, else the project's, else the current folder.
+    fn dir_of(&self, proj: Option<&str>, stack: Option<&str>) -> String {
+        match self.project_by(proj) {
+            Some(p) => p.stack(stack).map(|s| s.path.clone()).unwrap_or_else(|| p.path.clone()),
+            None => cwd(),
+        }
+    }
+    /// The folder for `id`, using the active stack when `id` is the active project.
+    fn work_dir(&self, id: Option<&str>) -> String {
+        let stack = if id.is_some() && id == self.project.as_deref() { self.stack.as_deref() } else { None };
+        self.dir_of(id, stack)
+    }
+    fn stack_name(&self, proj: Option<&str>, stack: Option<&str>) -> Option<String> {
+        self.project_by(proj).and_then(|p| p.stack(stack)).map(|s| s.name.clone())
+    }
     fn reload_templates(&mut self) { self.templates = store::list_templates(); }
 
     // ---- projects ---------------------------------------------------------------
@@ -315,10 +351,46 @@ impl App {
         None
     }
 
+    /// The stack to start in: the one whose folder holds the current folder;
+    /// else the last stack used, if the project is the last one used.
+    fn start_stack(&self) -> Option<String> {
+        let p = self.project_by(self.project.as_deref())?;
+        let here = norm_path(&cwd());
+        let sep = std::path::MAIN_SEPARATOR;
+        let inside = p.stacks.iter()
+            .filter(|s| { let sp = norm_path(&s.path); here == sp || here.starts_with(&format!("{sp}{sep}")) })
+            .max_by_key(|s| s.path.len());
+        if let Some(s) = inside { return Some(s.id.clone()); }
+        if self.cfg.active_project == self.project { self.cfg.active_stack.clone().filter(|id| p.stack(Some(id)).is_some()) } else { None }
+    }
+
     fn set_project(&mut self, id: Option<String>) {
+        if id != self.project {
+            self.stack = None;
+            self.cfg.active_stack = None;
+        }
         self.cfg.active_project = id.clone();
         self.project = id;
         store::save_config(&self.cfg);
+    }
+
+    /// Pick a stack of the active project (None: the whole project).
+    fn set_stack(&mut self, id: Option<String>) {
+        self.cfg.active_stack = id.clone();
+        self.stack = id;
+        store::save_config(&self.cfg);
+    }
+
+    /// Save a sent prompt: into this run's session folder, and the history list.
+    fn record(&mut self, text: &str, agent: &Agent, promptlate: Option<&str>, mode: &str, dir: &str, proj: Option<&str>, stack: Option<&str>) {
+        if self.session.is_none() { self.session = sessions::start().ok(); }
+        let project = self.project_by(proj).map(|p| p.name.clone());
+        let stack_name = self.stack_name(proj, stack);
+        if let Some(s) = &self.session {
+            let meta = sessions::Meta { agent: &agent.label, promptlate, project: project.as_deref(), stack: stack_name.as_deref(), mode, folder: dir };
+            if let Err(e) = sessions::save(s, text, &meta) { self.set_status(format!("Couldn't save the prompt to your session: {e}"), true); }
+        }
+        store::append_history(&HistoryEntry { ts: store::now_ms(), agent: agent.id.clone(), template: promptlate.map(String::from), mode: mode.into(), cwd: dir.into(), project: proj.map(String::from), text: text.into() });
     }
 
     // ---- main editor ------------------------------------------------------------
@@ -328,24 +400,85 @@ impl App {
             "{}{}{}{}",
             gray("agent "),
             self.agent().map(|a| cyan(&a.label)).unwrap_or_else(|| red("none")),
-            gray("   template "),
+            gray("   promptlate "),
             self.cfg.active_template.as_deref().map(yellow).unwrap_or_else(|| gray("none")),
         );
         let right = match self.project_by(self.project.as_deref()) {
-            Some(p) => format!("{}{}{}", gray("project "), cyan(&p.name), if is_dir(&p.path) { String::new() } else { red(" (folder missing)") }),
+            Some(p) => {
+                let stack = p.stack(self.stack.as_deref()).map(|s| format!("{}{}", gray(" › "), cyan(&s.name))).unwrap_or_default();
+                let dir = self.work_dir(self.project.as_deref());
+                format!("{}{}{stack}{}", gray("project "), cyan(&p.name), if is_dir(&dir) { String::new() } else { red(" (folder missing)") })
+            }
             None => gray(&format!("folder {}", short_path(&cwd(), 36))),
         };
-        const HINTS: Hints = &[("^S", "send"), ("^P", "project"), ("^T", "templates"), ("^G", "agents"), ("^R", "history"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
-        render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S.")
+        const HINTS: Hints = &[("^S", "send"), ("/", "commands"), ("^P", "project"), ("^T", "promptlates"), ("^G", "agents"), ("^R", "sessions"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
+        let mut sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S. Type / for commands.");
+        if slash::typed(&self.ed).is_some() {
+            let agent = self.agent().cloned();
+            let dir = self.work_dir(self.project.as_deref());
+            let key = format!("{}|{dir}|{}", agent.as_ref().map(|a| a.id.as_str()).unwrap_or(""), agent.as_ref().map(slash::cache_stamp).unwrap_or(0));
+            self.menu.load(key, || {
+                if let Some(a) = &agent { slash::refresh_in_background(a, Path::new(&dir)); }
+                let mut v = slash::ours(slash::MAIN);
+                if let Some(a) = &agent { v.extend(slash::agent_commands(a, Path::new(&dir))); }
+                v
+            });
+            let (w, _) = term::size();
+            let menu = self.menu.rows(&self.ed, w.saturating_sub(1));
+            // The prompt is one line here, so the menu goes just below it.
+            let at = sc.cursor.map(|c| c.1 + 1).unwrap_or(3) + menu.len();
+            slash::overlay(&mut sc.rows, menu, at);
+        }
+        sc
+    }
+
+    /// Run one of promptpad's commands from the main editor. Returns true to quit.
+    fn main_command(&mut self, name: &str) -> io::Result<bool> {
+        match name {
+            "sessions" => self.open_sessions()?,
+            "projects" => self.open_projects()?,
+            "promptlates" => self.open_templates()?,
+            "agents" => self.open_agents()?,
+            "settings" => self.open_settings()?,
+            "help" => self.open_help()?,
+            "quit" => return Ok(true),
+            "subagents" => {
+                let Some(agent) = self.agent().cloned() else { return Ok(false) };
+                let dir = self.work_dir(self.project.as_deref());
+                if let Some(line) = self.pick_subagent(&agent, Path::new(&dir))? {
+                    let had = self.ed.text();
+                    self.ed.set_text(&if had.trim().is_empty() { line } else { format!("{line}\n{had}") });
+                    self.ed.cursor_to_start();
+                    self.ed.end();
+                }
+            }
+            _ => {}
+        }
+        self.menu.refresh();
+        Ok(false)
     }
 
     /// Returns true to quit.
     fn main_key(&mut self, k: Key) -> io::Result<bool> {
-        if k.is_ctrl('s') || (k.alt && k.k == K::Enter) { self.open_send()?; return Ok(false); }
+        if let Some(p) = self.menu.key(&mut self.ed, &k) {
+            if let slash::Pick::Run(c) = p { return self.main_command(&c.name); }
+            return Ok(false);
+        }
+        if k.is_ctrl('s') || (k.alt && k.k == K::Enter) {
+            // A whole promptpad command typed out, like /sessions, runs here.
+            if let Some((name, args)) = slash::split(&self.ed.text()) {
+                if args.is_empty() && slash::MAIN.iter().any(|(n, _)| *n == name) {
+                    self.ed.set_text("");
+                    return self.main_command(&name);
+                }
+            }
+            self.open_send()?;
+            return Ok(false);
+        }
         if k.is_ctrl('t') { self.open_templates()?; return Ok(false); }
         if k.is_ctrl('g') { self.open_agents()?; return Ok(false); }
         if k.is_ctrl('p') { self.open_projects()?; return Ok(false); }
-        if k.is_ctrl('r') { self.open_history()?; return Ok(false); }
+        if k.is_ctrl('r') { self.open_sessions()?; return Ok(false); }
         if k.is_ctrl('q') || k.is_ctrl('c') || k.is_ctrl('d') { return Ok(true); }
         if k.k == K::F(1) { self.open_help()?; return Ok(false); }
         if k.is_ctrl('o') { self.open_settings()?; return Ok(false); }
@@ -572,6 +705,7 @@ impl App {
         let mut tpl = self.cfg.active_template.clone();
         let mut mode = self.cfg.mode.clone();
         let mut proj = self.project.clone();
+        let mut stk = self.stack.clone();
         let mut scroll = 0usize;
         let mut inst: HashMap<String, bool> = HashMap::new();
         loop {
@@ -579,9 +713,12 @@ impl App {
             let ww = w.saturating_sub(1);
             let a = self.db.agents[ai].clone();
             let installed = *inst.entry(a.id.clone()).or_insert_with(|| agents::which(&a.command).is_some());
-            let dir = self.work_dir(proj.as_deref());
+            let dir = self.dir_of(proj.as_deref(), stk.as_deref());
             let pname = self.project_by(proj.as_deref()).map(|p| p.name.clone());
-            let text = store::compose(&self.ed.text(), self.template(tpl.as_deref()), &dir, pname.as_deref());
+            let sname = self.stack_name(proj.as_deref(), stk.as_deref());
+            let raw = self.ed.text();
+            let as_cmd = slash::prepare(&self.db.agents[ai], Path::new(&dir), &raw);
+            let text = as_cmd.clone().unwrap_or_else(|| store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref(), sname.as_deref()));
             let label = |s: &str| format!("  {}", gray(&format!("{s:<10}")));
             let many = self.db.agents.len() > 1;
             let mut rows = vec![header(&bold("Ready to send"), "", ww), rule(ww), String::new()];
@@ -593,7 +730,7 @@ impl App {
                 if many { cyan(" ›") } else { String::new() },
                 if installed { green("ready") } else { red(&format!("\"{}\" isn't installed (Ctrl+G to set it up)", a.command)) }
             ));
-            rows.push(format!("{}{}", label("Template"), tpl.as_deref().map(yellow).unwrap_or_else(|| gray("none: your prompt goes as written"))));
+            rows.push(format!("{}{}", label("Promptlate"), if as_cmd.is_some() { gray("skipped: this is one of the agent's slash commands, sent as a command") } else { tpl.as_deref().map(yellow).unwrap_or_else(|| gray("none: your prompt goes as written")) }));
             let no_headless = mode == "headless" && a.headless_args.is_empty();
             rows.push(format!("{}{}", label("Mode"), match mode.as_str() {
                 "inside" => match session::unsupported(&a) {
@@ -611,7 +748,7 @@ impl App {
             rows.push(format!(
                 "{}{}  {}",
                 label("Project"),
-                pname.as_deref().map(bold).unwrap_or_else(|| gray("current folder")),
+                match (&pname, &sname) { (Some(p), Some(s)) => format!("{} {} {}", bold(p), gray("›"), bold(s)), (Some(p), None) => bold(p), _ => gray("current folder") },
                 if is_dir(&dir) { gray(&short_path(&dir, ww.saturating_sub(40).max(10))) } else { red(&format!("folder not found: {dir}")) }
             ));
             rows.push(String::new());
@@ -621,7 +758,7 @@ impl App {
             let room = h.saturating_sub(rows.len() + 2).max(1);
             scroll = scroll.min(pv.len().saturating_sub(room));
             for l in pv.iter().skip(scroll).take(room) { rows.push(format!("  {}", hl(l))); }
-            let mut hints = vec![("Enter", "launch"), ("←/→", "agent"), ("p", "project"), ("t", "template"), ("m", "mode")];
+            let mut hints = vec![("Enter", "launch"), ("←/→", "agent"), ("p", "project"), ("t", "promptlate"), ("m", "mode")];
             if mode == "inside" { hints.push(("a", "access")); }
             hints.extend([("↑/↓", "scroll"), ("Esc", "back to editing")]);
             let rows = self.finish(rows, &hints);
@@ -632,8 +769,8 @@ impl App {
                 match (&k.k, k.plain()) {
                     (K::Esc, _) => return Ok(()),
                     (K::Char('q'), _) if k.ctrl => return Ok(()),
-                    (K::Enter, _) => return self.launch(ai, tpl, mode, proj),
-                    (K::Char('s'), _) if k.ctrl => return self.launch(ai, tpl, mode, proj),
+                    (K::Enter, _) => return self.launch(ai, tpl, mode, proj, stk),
+                    (K::Char('s'), _) if k.ctrl => return self.launch(ai, tpl, mode, proj, stk),
                     (K::Left, _) => ai = (ai + n - 1) % n,
                     (K::Right | K::Tab, _) => ai = (ai + 1) % n,
                     (K::Up, _) => scroll = scroll.saturating_sub(1),
@@ -646,9 +783,14 @@ impl App {
                         tpl = names[(i + 1) % names.len()].clone();
                     }
                     (_, Some('p')) => {
-                        let ids: Vec<Option<String>> = std::iter::once(None).chain(self.projects.iter().map(|p| Some(p.id.clone()))).collect();
-                        let i = ids.iter().position(|x| *x == proj).unwrap_or(0);
-                        proj = ids[(i + 1) % ids.len()].clone();
+                        // Steps through: current folder, each project, and each project's stacks.
+                        let mut places: Vec<(Option<String>, Option<String>)> = vec![(None, None)];
+                        for p in &self.projects {
+                            places.push((Some(p.id.clone()), None));
+                            for s in &p.stacks { places.push((Some(p.id.clone()), Some(s.id.clone()))); }
+                        }
+                        let i = places.iter().position(|x| x.0 == proj && x.1 == stk).unwrap_or(0);
+                        (proj, stk) = places[(i + 1) % places.len()].clone();
                     }
                     (_, Some('m')) => mode = match mode.as_str() { "inside" => "interactive", "interactive" => "headless", _ => "inside" }.into(),
                     (_, Some('a')) if mode == "inside" => {
@@ -661,10 +803,11 @@ impl App {
         }
     }
 
-    fn launch(&mut self, ai: usize, tpl: Option<String>, mode: String, proj: Option<String>) -> io::Result<()> {
+    fn launch(&mut self, ai: usize, tpl: Option<String>, mode: String, proj: Option<String>, stk: Option<String>) -> io::Result<()> {
         let agent = self.db.agents[ai].clone();
-        let dir = self.work_dir(proj.as_deref());
+        let dir = self.dir_of(proj.as_deref(), stk.as_deref());
         let pname = self.project_by(proj.as_deref()).map(|p| p.name.clone());
+        let sname = self.stack_name(proj.as_deref(), stk.as_deref());
         if !is_dir(&dir) {
             self.set_status(format!("The project folder doesn't exist anymore: {dir}"), true);
             return Ok(());
@@ -673,26 +816,32 @@ impl App {
         self.cfg.active_template = tpl.clone();
         self.cfg.mode = mode.clone();
         self.set_project(proj.clone());
+        self.set_stack(stk.clone());
         let raw = self.ed.text();
-        let text = store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref());
+        // An agent slash command goes as typed: a promptlate around it would stop it being a command.
+        let text = slash::prepare(&agent, Path::new(&dir), &raw).unwrap_or_else(|| store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref(), sname.as_deref()));
         if mode == "inside" {
             if let Some(why) = session::unsupported(&agent) {
                 self.set_status(why, true);
                 return Ok(());
             }
-            store::append_history(&HistoryEntry { ts: store::now_ms(), agent: agent.id.clone(), template: tpl, mode, cwd: dir.clone(), project: proj.clone(), text: raw });
+            self.record(&raw, &agent, tpl.as_deref(), &mode, &dir, proj.as_deref(), stk.as_deref());
             self.ed.set_text("");
             self.save_draft();
-            let place = pname.unwrap_or_else(|| short_path(&dir, 40));
-            return self.chat(agent, text, dir, place, proj);
+            let place = match (pname, sname) {
+                (Some(p), Some(s)) => format!("{p} › {s}"),
+                (Some(p), None) => p,
+                _ => short_path(&dir, 40),
+            };
+            return self.chat(agent, text, dir, place, proj, stk);
         }
         let note = format!("promptpad → {} ({mode}) in {dir}", agent.label);
         let ok = self.external(&note, mode == "headless", || agents::run(&agent, &text, &mode, Path::new(&dir)).map(|_| ()))?;
         if ok {
-            store::append_history(&HistoryEntry { ts: store::now_ms(), agent: agent.id.clone(), template: tpl, mode, cwd: dir, project: proj, text: raw });
+            self.record(&raw, &agent, tpl.as_deref(), &mode, &dir, proj.as_deref(), stk.as_deref());
             self.ed.set_text("");
             self.save_draft();
-            self.set_status(format!("Sent to {}. Ctrl+Z brings the prompt back, Ctrl+R shows history.", agent.label), false);
+            self.set_status(format!("Sent to {}. Ctrl+Z brings the prompt back, Ctrl+R shows your sessions.", agent.label), false);
         }
         Ok(())
     }
@@ -709,10 +858,10 @@ impl App {
                 previews.push(t.body.clone());
             }
             let spec = ListSpec {
-                title: "Templates".into(),
-                subtitle: Some(format!("The active template (●) wraps every prompt you send. {{{{prompt}}}} marks where your text goes. Templates are plain .md files in {}", store::paths().templates.display())),
-                items, previews: Some(previews), preview_title: "template",
-                hints: &[("Enter", "use"), ("e", "edit"), ("n", "new"), ("s", "save prompt as template"), ("i", "insert into prompt"), ("c", "copy"), ("d", "delete"), ("Esc", "back")],
+                title: "Promptlates".into(),
+                subtitle: Some(format!("The active promptlate (●) wraps every prompt you send. {{{{prompt}}}} marks where your text goes. Promptlates are plain .md files in {}", store::paths().templates.display())),
+                items, previews: Some(previews), preview_title: "promptlate",
+                hints: &[("Enter", "use"), ("e", "edit"), ("n", "new"), ("s", "save prompt as promptlate"), ("i", "insert into prompt"), ("c", "copy"), ("d", "delete"), ("Esc", "back")],
                 empty: "",
             };
             let ev = self.list(&spec, &mut st)?;
@@ -723,8 +872,8 @@ impl App {
                     self.cfg.active_template = if i == 0 { None } else { Some(self.templates[i - 1].name.clone()) };
                     store::save_config(&self.cfg);
                     let msg = match &self.cfg.active_template {
-                        Some(n) => format!("Template \"{n}\" will wrap your prompt"),
-                        None => "No template: prompts go as written".into(),
+                        Some(n) => format!("Promptlate \"{n}\" will wrap your prompt"),
+                        None => "No promptlate: prompts go as written".into(),
                     };
                     self.set_status(msg, false);
                     return Ok(());
@@ -745,7 +894,7 @@ impl App {
                         return Ok(());
                     }
                     (Some('c'), Some(t)) => {
-                        let name = self.ask_text("Copy template", "Name for the copy:", &format!("{}-copy", t.name), false, "")?;
+                        let name = self.ask_text("Copy promptlate", "Name for the copy:", &format!("{}-copy", t.name), false, "")?;
                         let name = slug(&name.unwrap_or_default());
                         if name.is_empty() { continue; }
                         if self.templates.iter().any(|x| x.name == name) { self.set_status(format!("\"{name}\" already exists"), true); continue; }
@@ -754,8 +903,8 @@ impl App {
                         self.set_status(format!("Copied to \"{name}\""), false);
                     }
                     (Some('d'), Some(t)) => {
-                        let msg = format!("Delete the template \"{}\"? This removes {}.", t.name, t.file.display());
-                        if self.ask_yes_no("Delete template", &msg, false)? == Some(true) {
+                        let msg = format!("Delete the promptlate \"{}\"? This removes {}.", t.name, t.file.display());
+                        if self.ask_yes_no("Delete promptlate", &msg, false)? == Some(true) {
                             store::delete_template(&t.name);
                             if self.cfg.active_template.as_deref() == Some(t.name.as_str()) { self.cfg.active_template = None; store::save_config(&self.cfg); }
                             self.reload_templates();
@@ -769,14 +918,14 @@ impl App {
     }
 
     fn new_template(&mut self, body: Option<String>) -> io::Result<()> {
-        let raw = self.ask_text("New template", "Name (letters, numbers and dashes):", "", false, "Example: refactor-safely")?;
+        let raw = self.ask_text("New promptlate", "Name (letters, numbers and dashes):", "", false, "Example: refactor-safely")?;
         let name = slug(&raw.unwrap_or_default());
         if name.is_empty() { return Ok(()); }
         if self.templates.iter().any(|t| t.name == name) {
-            self.set_status(format!("A template called \"{name}\" already exists"), true);
+            self.set_status(format!("A promptlate called \"{name}\" already exists"), true);
             return Ok(());
         }
-        let Some(description) = self.ask_text("New template", "One line about what it is for (optional):", "", false, "")? else { return Ok(()) };
+        let Some(description) = self.ask_text("New promptlate", "One line about what it is for (optional):", "", false, "")? else { return Ok(()) };
         let t = Template { name, description, body: body.unwrap_or_else(|| STARTER.into()), file: PathBuf::new() };
         self.edit_template(t, true)
     }
@@ -789,20 +938,20 @@ impl App {
         loop {
             let title = format!(
                 "{}{}{}{}",
-                bold("Editing template "),
+                bold("Editing promptlate "),
                 yellow(&t.name),
                 if is_new { gray(" (new)") } else { String::new() },
                 if ed.is_modified() || meta_changed { gray("  • unsaved") } else { String::new() }
             );
             let st = self.st();
             let sc = render_editor(&mut ed, &st, &title, &gray(&t.description), HINTS,
-                "Write the template. Put {{prompt}} where your prompt should go; leave it out and your prompt is added at the end.");
+                "Write the promptlate. Put {{prompt}} where your prompt should go; leave it out and your prompt is added at the end.");
             draw(&sc)?;
             for k in self.keys()? {
                 if k.is_ctrl('s') {
                     store::save_template(&t.name, &t.description, &ed.text());
                     self.reload_templates();
-                    self.set_status(format!("Saved template \"{}\"", t.name), false);
+                    self.set_status(format!("Saved promptlate \"{}\"", t.name), false);
                     return Ok(());
                 }
                 if k.k == K::Esc || k.is_ctrl('q') {
@@ -812,7 +961,7 @@ impl App {
                     return Ok(());
                 }
                 if k.is_ctrl('d') {
-                    if let Some(d) = self.ask_text("Description", "One line about what this template is for:", &t.description, false, "")? {
+                    if let Some(d) = self.ask_text("Description", "One line about what this promptlate is for:", &t.description, false, "")? {
                         t.description = d;
                         meta_changed = true;
                     }
@@ -993,14 +1142,35 @@ impl App {
             items.push(Item { label: cyan("+ Add a folder…"), tag: " ".into(), detail: add_detail.into() });
             let add_idx = items.len() - 1;
             let spec = ListSpec {
-                title: "Projects".into(),
-                subtitle: Some("Agents start inside the selected project (●), so they work on the right code. Pick one, or add a folder.".into()),
+                title: project_tabs(0),
+                subtitle: Some("Agents start inside the selected project (●), so they work on the right code. Pick one, or add a folder. Tab shows the project's stacks, then its skills.".into()),
                 items, previews: None, preview_title: "",
-                hints: &[("Enter", "select"), ("a", "add folder"), ("r", "rename"), ("d", "remove"), ("Esc", "back")],
+                hints: &[("Enter", "select"), ("Tab", "stacks"), ("a", "add folder"), ("r", "rename"), ("d", "remove"), ("Esc", "back")],
                 empty: "",
             };
             let ev = self.list(&spec, &mut st)?;
             let cur = if st.sel >= 1 && st.sel < add_idx { self.projects.get(st.sel - 1).cloned() } else { None };
+            if let LE::Key(Key { k: k @ (K::Tab | K::BackTab), .. }) = &ev {
+                // Skills of the highlighted row; on "Add a folder", of the active project.
+                let (dir, name) = match (&cur, st.sel) {
+                    (Some(p), _) => (p.path.clone(), p.name.clone()),
+                    (None, 0) => (cwd(), "the current folder".to_string()),
+                    _ => (self.work_dir(self.project.as_deref()), self.project_by(self.project.as_deref()).map(|p| p.name.clone()).unwrap_or_else(|| "the current folder".into())),
+                };
+                if !is_dir(&dir) { self.set_status(format!("That folder doesn't exist anymore: {dir}"), true); continue; }
+                let pid = match (&cur, st.sel) { (Some(p), _) => Some(p.id.clone()), (None, 0) => None, _ => self.project.clone() };
+                // 1 = Stacks, 2 = Skills; stepping past either end comes back here.
+                let mut tab = if *k == K::Tab { 1 } else { 2 };
+                loop {
+                    let nav = if tab == 1 { self.project_stacks(pid.clone(), &name)? } else { self.project_skills(&dir, &name)? };
+                    match nav {
+                        Nav::Close => return Ok(()),
+                        Nav::Next => { tab += 1; if tab > 2 { break; } }
+                        Nav::Prev => { tab -= 1; if tab < 1 { break; } }
+                    }
+                }
+                continue;
+            }
             match ev {
                 LE::Cancel => return Ok(()),
                 LE::Select(i) if i == add_idx => { self.add_project()?; }
@@ -1041,6 +1211,58 @@ impl App {
         }
     }
 
+    /// The Skills tab of the Projects screen.
+    fn project_skills(&mut self, dir: &str, name: &str) -> io::Result<Nav> {
+        let load = || {
+            let found = skills::find(Path::new(dir));
+            let texts: Vec<String> = found.iter().map(|s| std::fs::read_to_string(&s.path).unwrap_or_default().replace("\r\n", "\n")).collect();
+            (found, texts)
+        };
+        let (mut found, mut texts) = load();
+        let mut st = LS::default();
+        loop {
+            let items = found.iter().map(|s| {
+                let desc = if s.description.is_empty() { String::new() } else { format!("{}  ", s.description) };
+                Item::new(s.name.clone(), format!("{desc}{}", s.rel))
+            }).collect();
+            let count = match found.len() { 0 => "no skills".to_string(), 1 => "1 skill".to_string(), n => format!("{n} skills") };
+            let spec = ListSpec {
+                title: project_tabs(2),
+                subtitle: Some(format!("{count} in {name} ({}). promptpad looks for SKILL.md, skills.md and SKILLS.md files, such as .claude/skills/<name>/SKILL.md.", short_path(dir, 50))),
+                items,
+                previews: Some(texts.clone()),
+                preview_title: "skill file",
+                hints: &[("Enter", "use in prompt"), ("v", "view file"), ("r", "rescan"), ("Tab", "projects"), ("Shift+Tab", "stacks"), ("Esc", "back")],
+                empty: "No skills in this folder. Add a SKILL.md (for example .claude/skills/<name>/SKILL.md), then press r.",
+            };
+            match self.list(&spec, &mut st)? {
+                LE::Cancel => return Ok(Nav::Close),
+                LE::Select(i) => {
+                    let s = &found[i];
+                    let line = format!("Use the {} skill.", s.name);
+                    let on_empty_line = self.ed.lines.get(self.ed.row).is_none_or(|l| l.iter().all(|c| c.is_whitespace()));
+                    self.ed.insert_text(&if on_empty_line { line } else { format!("\n{line}") }, "paste");
+                    self.set_status(format!("Added the {} skill to your prompt.", s.name), false);
+                    return Ok(Nav::Close);
+                }
+                LE::Key(k) => match (&k.k, k.plain()) {
+                    (K::Tab, _) => return Ok(Nav::Next),
+                    (K::BackTab, _) => return Ok(Nav::Prev),
+                    (_, Some('v')) if !found.is_empty() => {
+                        let s = found[st.sel].clone();
+                        let text = format!("{}\n\n{}", s.path.display(), texts[st.sel]);
+                        self.show_message(&s.name, &text)?;
+                    }
+                    (_, Some('r')) => {
+                        (found, texts) = load();
+                        self.set_status(format!("Found {}.", match found.len() { 1 => "1 skill".to_string(), n => format!("{n} skills") }), false);
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
     fn add_project(&mut self) -> io::Result<()> {
         let start = self.project_by(self.project.as_deref())
             .filter(|p| is_dir(&p.path))
@@ -1059,7 +1281,7 @@ impl App {
         let mut id = base.clone();
         let mut n = 2;
         while self.projects.iter().any(|p| p.id == id) { id = format!("{base}-{n}"); n += 1; }
-        self.projects.push(Project { id: id.clone(), name: name.clone(), path: dir });
+        self.projects.push(Project { id: id.clone(), name: name.clone(), path: dir, ..Default::default() });
         store::save_projects(&self.projects);
         if self.ask_yes_no("Project added", &format!("Added \"{name}\". Switch to it now?"), true)? == Some(true) { self.set_project(Some(id)); }
         self.set_status(format!("Added project {name}"), false);
@@ -1202,8 +1424,9 @@ impl App {
   Pasting                    pasted line breaks never trigger anything
 
 SCREENS
-  Ctrl+P   projects       Ctrl+T   templates   Ctrl+G   agents
-  Ctrl+R   history        Ctrl+O   settings    F1       this help
+  Ctrl+P   projects, stacks and skills (Tab switches)
+  Ctrl+T   promptlates    Ctrl+G   agents      Ctrl+R   sessions
+  Ctrl+O   settings       F1       this help
   Ctrl+Q   quit (draft is kept)
 
 MODES (Ctrl+O, or m on the send screen)
@@ -1214,19 +1437,36 @@ MODES (Ctrl+O, or m on the send screen)
   headless      runs it once and prints the answer
   Access (inside promptpad): read only, can edit files, or full access. Change it
   in settings, with a on the send screen, or Ctrl+O during a chat.
+  In a chat: Ctrl+↑ picks a tool call, Enter opens it. Subagents and what
+  they are doing show on the right in wide windows; F2 hides or shows them.
 
 PROJECTS
   Agents start inside the selected project's folder. Ctrl+P to switch or
   add folders (a folder browser opens; t lets you paste a path). On the
-  send screen, p switches project for that send. promptpad picks the
-  project that contains the folder you start it from; started from your
+  send screen, p switches project and stack for that send. promptpad picks
+  the project that contains the folder you start it from; started from your
   home folder, it remembers the last project you used.
 
-TEMPLATES
-  The active template wraps every prompt. In a template, {{{{prompt}}}} is
-  replaced by your text, {{{{project}}}} by the project name, {{{{cwd}}}} by its
-  folder, {{{{date}}}} by today. Without {{{{prompt}}}}, your text is added
-  after the template.
+STACKS
+  A stack is a part of a project in its own folder: an API, a UI, a service.
+  Ctrl+P, then Tab: add stacks (a), give each a promptlate (t). Picking a
+  stack starts the agent in its folder and switches to its promptlate.
+
+SKILLS
+  Ctrl+P, then Tab twice: every SKILL.md, skills.md or SKILLS.md in the
+  project. Enter adds a line asking the agent to use that skill.
+
+PROMPTLATES
+  The active promptlate wraps every prompt. In a promptlate, {{{{prompt}}}} is
+  replaced by your text, {{{{project}}}} by the project name, {{{{stack}}}} by
+  the stack, {{{{cwd}}}} by the folder, {{{{date}}}} by today. Without
+  {{{{prompt}}}}, your text is added after the promptlate. Built in: think-first,
+  plan-only, bug-hunt, review, and api, ui, microservice for stacks.
+
+SESSIONS
+  Every prompt you send is saved as a Markdown file in a session folder
+  (sessions/session-YYYY-MM-DD). Ctrl+R or promptpad sessions lists them:
+  open one, load any prompt back, or continue the session.
 
 AGENTS
   Claude Code and Codex show their tool calls inside promptpad and keep the

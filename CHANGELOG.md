@@ -2,6 +2,27 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **Stacks.** Split a project into the parts that live in their own folders, like an API, a UI and a service. Add them in the new Stacks tab of Ctrl+P, and give each one a promptlate. Picking a stack starts the agent in its folder and switches to its promptlate, and `p` on the send screen steps through projects and stacks.
+- **Skills tab** in Ctrl+P: every `SKILL.md`, `skills.md` or `SKILLS.md` in the project. Enter adds a line asking the agent to use it.
+- **Sessions.** Every prompt you send, chat follow-ups included, is saved as a Markdown file in `~/.promptpad/sessions/session-YYYY-MM-DD` (one folder per promptpad run). `promptpad sessions` or Ctrl+R lists them: load any prompt back into the editor, or continue a session. Prompts from before 1.2 are under "Older history".
+- **Slash commands.** Type `/` at the start of an empty prompt for a menu, each command marked with who runs it: `✦ promptpad` (`/sessions`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts show as `/prompts:name` and promptpad fills them in. An agent's command is sent without your promptlate around it.
+- **`/subagents`** lists the subagents the agent can use and adds a line asking for one.
+- **Tool calls you can open.** Each tool call is one line with an icon for what it does. Ctrl+↑ picks one and Enter opens it, showing the full command, the edit as a diff, or what came back.
+- **Subagents panel.** In a wide window, a panel on the right lists the subagents that are running, what each is doing and for how long, without covering the message box. F2 hides it. A subagent's own tool calls show under the call that started it.
+- New promptlates `api`, `ui` and `microservice`, and a `{{stack}}` variable.
+
+### Changed
+- Templates are now called **promptlates** everywhere. Your `~/.promptpad/templates` folder moves to `~/.promptpad/promptlates` the first time 1.2 opens, and `promptpad templates` and `--template` still work.
+- Ctrl+R opens sessions instead of the history list.
+
+### Fixed
+- A subagent started in the background no longer shows as finished while it is still working, and nothing is left showing as running after the agent ends.
+- "done" no longer appears twice after a turn that started background subagents.
+- On macOS and Linux, stopping an agent with Esc now also stops the commands it started.
+
 ## [1.1.0] - 2026-12-20
 
 ### Added

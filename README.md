@@ -2,7 +2,7 @@
 
 **Enter adds a line. Ctrl+S sends.**
 
-promptpad is a terminal prompt editor for Claude Code, Codex, Gemini CLI and other CLI agents. You write the whole prompt with lists, templates and undo, check exactly what the agent will receive, then send it into the right project. The agent can run right inside promptpad: its replies and tool calls stream in, and you write follow-ups in the same editor. It's a single Rust binary with nothing else to install.
+promptpad is a terminal prompt editor for Claude Code, Codex, Gemini CLI and other CLI agents. You write the whole prompt with lists, promptlates and undo, check exactly what the agent will receive, then send it into the right project. The agent can run right inside promptpad: its replies and tool calls stream in, and you write follow-ups in the same editor. It's a single Rust binary with nothing else to install.
 
 Website: **https://snyype.github.io/promptpad** · [Changelog](https://snyype.github.io/promptpad/changelog.html)
 
@@ -34,7 +34,8 @@ promptpad notes.md              start from a file
 promptpad --agent codex         pick an agent up front
 promptpad --project my-app      start in a saved project
 promptpad projects [add [folder] [name]]
-promptpad agents | templates | where
+promptpad sessions                pick a past session and prompt
+promptpad agents | promptlates | where
 promptpad update [--check]
 promptpad changelog
 ```
@@ -48,8 +49,10 @@ promptpad changelog
 | Alt+↑ / Alt+↓ | move a line |
 | Ctrl+Z / Ctrl+Y | undo / redo |
 | Ctrl+Shift+Backspace | clear everything (undo with Ctrl+Z); also Ctrl+Shift+Delete or Ctrl+N |
-| Ctrl+P / Ctrl+T / Ctrl+G / Ctrl+R | projects / templates / agents / history |
-| Ctrl+O | settings: agent, mode, access, template, project |
+| Ctrl+P | projects, with Stacks and Skills tabs (Tab switches) |
+| Ctrl+T / Ctrl+G / Ctrl+R | promptlates / agents / sessions |
+| `/` | commands: promptpad's own and the agent's |
+| Ctrl+O | settings: agent, mode, access, promptlate, project |
 | F1 | all keys |
 | Ctrl+Q | quit (the draft is saved) |
 
@@ -57,13 +60,25 @@ Every command also works with the short name `pp`.
 
 ### Running agents inside promptpad
 
-In the default mode, **inside promptpad**, the agent runs in the background and promptpad shows its replies as they arrive, with each tool call on one line (`✓ Read src/main.rs`, `$ cargo test`). Follow-ups go in the editor at the bottom: Enter adds a line, Ctrl+S sends, and the conversation continues. Esc stops the agent; Ctrl+T opens the same conversation in the agent's own interface.
+In the default mode, **inside promptpad**, the agent runs in the background and promptpad shows its replies as they arrive, with each tool call on one line and an icon for what it does. Ctrl+↑ picks a tool call and Enter opens it, to see the command, the edit as a diff, or what came back. Subagents show under the call that started them, and in a wide window a panel on the right lists the ones running and what each is doing (F2 hides it). Follow-ups go in the editor at the bottom: Enter adds a line, Ctrl+S sends, and the conversation continues. Esc stops the agent; Ctrl+T opens the same conversation in the agent's own interface.
 
 What the agent may do is set per send: **read only**, **can edit files** (default) or **full access**. Change it in settings (Ctrl+O), with `a` on the send screen, or with Ctrl+O during a chat. If something gets blocked, raise the access and press Ctrl+S on an empty box to retry.
 
 Claude Code and Codex show tool calls and keep the conversation; other agents with a headless command show their plain output. The other modes, **interactive** (the agent's own interface) and **headless** (one answer, printed), are still there: press `m` on the send screen.
 
-Templates, agents, projects, history and your draft live in `~/.promptpad`. Templates are plain Markdown files: `{{prompt}}` marks where your text goes, and `{{project}}`, `{{cwd}}` and `{{date}}` are filled in for you.
+### Slash commands
+
+Type `/` at the start of an empty prompt for a menu of commands, each marked with who runs it: `✦ promptpad` (`/sessions`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts (`~/.codex/prompts`) show as `/prompts:name`, and promptpad fills them in for you. An agent's command is sent as a command, without your promptlate around it.
+
+### Promptlates, stacks and sessions
+
+**Promptlates** are promptpad's templates: plain Markdown files where `{{prompt}}` marks where your text goes, and `{{project}}`, `{{stack}}`, `{{cwd}}` and `{{date}}` are filled in for you. Built in: think-first, plan-only, bug-hunt, review, and api, ui and microservice for stacks.
+
+**Stacks** are the parts of a project that live in their own folders, like an API, a UI and a service. Add them in Ctrl+P, Stacks tab. Picking a stack starts the agent in its folder and switches to its promptlate.
+
+**Sessions.** Every prompt you send is saved as a Markdown file in `~/.promptpad/sessions/session-YYYY-MM-DD`, one folder per promptpad run. `promptpad sessions` or Ctrl+R lists them: load any prompt back, or continue a session.
+
+Promptlates, agents, projects, sessions and your draft live in `~/.promptpad`.
 
 ## Benchmarks
 

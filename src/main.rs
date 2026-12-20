@@ -6,6 +6,8 @@ mod app;
 mod editor;
 mod input;
 mod session;
+mod sessions;
+mod skills;
 mod store;
 mod style;
 mod term;
@@ -21,23 +23,24 @@ Usage
   promptpad                        open the editor (your last draft is restored)
   promptpad <file>                 open the editor with the text of a file
   promptpad --agent <id>           start with this agent selected
-  promptpad --template <name|none> start with this template active
+  promptpad --promptlate <name|none> start with this promptlate active
   promptpad --project <name>       start in a saved project
   promptpad projects               list your projects
   promptpad projects add [folder] [name]   save a folder as a project (default: here)
   promptpad agents                 list your agents
-  promptpad templates              list your templates
+  promptpad promptlates            list your promptlates
+  promptpad sessions               pick a past session and prompt (every prompt you send is saved)
   promptpad where                  show where promptpad keeps its files
   promptpad update [--check]       update promptpad to the latest release
   promptpad changelog              show where to read what changed
 
 pp is a short name for promptpad: every command above also works as pp.
 
-Inside: Enter = new line, Ctrl+S = send, Ctrl+P projects, Ctrl+T templates, Ctrl+G agents, Ctrl+O settings, F1 help.";
+Inside: Enter = new line, Ctrl+S = send, Ctrl+P projects, stacks and skills, Ctrl+T promptlates, Ctrl+R sessions, Ctrl+G agents, Ctrl+O settings, F1 help.";
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut opts = app::Opts { agent: None, template: None, project: None, text: None };
+    let mut opts = app::Opts { agent: None, sessions: false, template: None, project: None, text: None };
     let mut file: Option<String> = None;
     let mut cmd: Option<(String, Vec<String>)> = None;
     let mut i = 0;
@@ -48,9 +51,13 @@ fn main() -> ExitCode {
             "-h" | "--help" => { println!("{HELP}"); return ExitCode::SUCCESS; }
             "-v" | "--version" => { println!("{}", env!("CARGO_PKG_VERSION")); return ExitCode::SUCCESS; }
             "-a" | "--agent" => opts.agent = val(),
-            "-t" | "--template" => opts.template = val(),
+            "-t" | "--promptlate" | "--template" => opts.template = val(),
             "-p" | "--project" => opts.project = val(),
-            "agents" | "templates" | "where" | "changelog" => cmd = Some((a.to_string(), vec![])),
+            "agents" | "where" | "changelog" => cmd = Some((a.to_string(), vec![])),
+            "promptlates" | "templates" => cmd = Some(("promptlates".to_string(), vec![])),
+            "sessions" => {
+                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() { opts.sessions = true; } else { cmd = Some((a.to_string(), vec![])); }
+            }
             "update" => {
                 update::cleanup_old();
                 let check = argv[i + 1..].iter().any(|x| x == "--check");
@@ -128,7 +135,15 @@ fn subcommand(c: &str, rest: &[String]) -> ExitCode {
     match c {
         "where" => println!("{}", store::paths().root.display()),
         "changelog" => println!("promptpad {}\nChangelog: {}", update::VERSION, update::changelog_url(update::VERSION)),
-        "templates" => {
+        "sessions" => {
+            let all = sessions::list();
+            if all.is_empty() { println!("No sessions yet. Every prompt you send is saved in a session."); }
+            for s in &all {
+                println!("{:<24} {:>3} prompt{}  {}", s.name, s.count, if s.count == 1 { " " } else { "s" }, s.last);
+            }
+            println!("\n{}", store::paths().sessions.display());
+        }
+        "promptlates" => {
             for t in store::list_templates() {
                 let on = if cfg.active_template.as_deref() == Some(t.name.as_str()) { "●" } else { " " };
                 println!("{on} {:<20} {}", t.name, t.description);
@@ -167,7 +182,7 @@ fn subcommand(c: &str, rest: &[String]) -> ExitCode {
                     let mut id = base.clone();
                     let mut n = 2;
                     while projects.iter().any(|p| p.id == id) { id = format!("{base}-{n}"); n += 1; }
-                    projects.push(store::Project { id, name: name.clone(), path: dir_s.clone() });
+                    projects.push(store::Project { id, name: name.clone(), path: dir_s.clone(), ..Default::default() });
                     store::save_projects(&projects);
                     println!("Added project \"{name}\" → {dir_s}");
                 }

@@ -48,5 +48,7 @@ pub fn wait_key() -> io::Result<()> {
 }
 
 pub fn size() -> (usize, usize) {
+    #[cfg(test)]
+    if let Some((w, h)) = std::env::var("PP_TEST_SIZE").ok().and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }) { return (w, h); }
     terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 24))
 }

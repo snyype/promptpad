@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
 
 // ---- access levels --------------------------------------------------------------
 
@@ -106,13 +107,24 @@ pub fn build_args(a: &Agent, prompt: &str, access: Access, session: Option<&str>
 pub enum Ev {
     /// The conversation id to resume with.
     Session(String),
+    /// The commands, skills and subagents the agent says it has.
+    Catalog(Catalog),
     /// A piece of reply text arriving live.
     Delta(String),
     /// A finished block of reply text (replaces the live text, if any).
     Text(String),
     Thinking,
-    Tool { id: String, label: String },
-    ToolDone { id: String, ok: bool, note: String },
+    /// A tool call started: a one-line label, and what it was given.
+    /// `parent` is the subagent call this one runs inside, if any.
+    Tool { id: String, label: String, kind: Kind, input: String, parent: Option<String> },
+    /// What a running subagent is doing now.
+    Progress { id: String, note: String },
+    /// The subagent call `id` keeps working in the background after its call returns.
+    Background { id: String },
+    /// A background subagent finished.
+    TaskDone { id: String, ok: bool, note: String, output: String },
+    /// A tool call finished: a short note and its full output.
+    ToolDone { id: String, ok: bool, note: String, output: String },
     Denied { id: String, note: String },
     /// The turn ended.
     Done { ok: bool, note: Option<String>, cost: Option<f64> },
@@ -121,6 +133,125 @@ pub enum Ev {
     Stderr(String),
     /// The agent's output ended.
     Eof,
+}
+
+/// What Claude Code lists when it starts: every slash command it takes, the
+/// ones that only work in its own interface, its subagents and skills.
+#[derive(Debug, PartialEq, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Catalog {
+    pub commands: Vec<String>,
+    pub terminal: Vec<String>,
+    pub agents: Vec<String>,
+    pub skills: Vec<String>,
+}
+
+fn catalog_of(init: &Value) -> Catalog {
+    let list = |k: &str| init[k].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+    Catalog { commands: list("slash_commands"), terminal: list("terminal_slash_commands"), agents: list("agents"), skills: list("skills") }
+}
+
+/// Ask Claude Code for its catalog without using the model: /cost is answered
+/// locally, and the session isn't saved.
+pub fn fetch_catalog(a: &Agent, cwd: &Path) -> Option<Catalog> {
+    if flavor(a) != Flavor::Claude { return None; }
+    let args = ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"].iter().map(|s| s.to_string()).collect();
+    let (prog, args) = agents::resolve(&a.command, args).ok()?;
+    let mut c = Command::new(prog);
+    c.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    agents::apply_env(a, &mut c).ok()?;
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); } // no console window
+    let mut child = c.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(b"/cost"); }
+    let out = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if line.contains("\"subtype\":\"init\"") {
+                if let Ok(j) = serde_json::from_str::<Value>(&line) { let _ = tx.send(catalog_of(&j)); }
+                return;
+            }
+        }
+    });
+    let got = rx.recv_timeout(Duration::from_secs(30)).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    got.filter(|c| !c.commands.is_empty())
+}
+
+/// What a tool does, for its icon.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Kind { Read, Edit, Shell, Search, Web, Agent, Skill, Todo, Other }
+
+impl Kind {
+    pub fn of(name: &str) -> Kind {
+        match name {
+            "Read" | "LS" => Kind::Read,
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Kind::Edit,
+            "Bash" | "PowerShell" | "shell" | "BashOutput" | "KillShell" => Kind::Shell,
+            "Glob" | "Grep" => Kind::Search,
+            "WebFetch" | "WebSearch" => Kind::Web,
+            "Task" | "Agent" => Kind::Agent,
+            "Skill" => Kind::Skill,
+            "TodoWrite" => Kind::Todo,
+            _ => Kind::Other,
+        }
+    }
+    /// One column wide in every terminal font we know of.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Kind::Read => "≡", Kind::Edit => "✎", Kind::Shell => "❯", Kind::Search => "⌕",
+            Kind::Web => "◍", Kind::Agent => "◆", Kind::Skill => "★", Kind::Todo => "☰", Kind::Other => "◇",
+        }
+    }
+}
+
+/// Keep stored tool text to a size worth showing.
+pub fn clip(s: &str, max_lines: usize) -> String {
+    let s = s.trim_end();
+    let n = s.lines().count();
+    let mut out: String = s.lines().take(max_lines).map(|l| if l.chars().count() > 400 { format!("{}…", l.chars().take(399).collect::<String>()) } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+    if n > max_lines { out.push_str(&format!("\n… {} more lines", n - max_lines)); }
+    out
+}
+
+/// The full input of a tool call, readable: the command, the edit as -/+ lines, and so on.
+pub fn tool_input(name: &str, input: &Value) -> String {
+    let s = |k: &str| str_of(input, k).to_string();
+    let diff = |old: &str, new: &str| {
+        let mut v: Vec<String> = old.lines().map(|l| format!("- {l}")).collect();
+        v.extend(new.lines().map(|l| format!("+ {l}")));
+        v.join("\n")
+    };
+    let body = match name {
+        "Bash" | "PowerShell" | "shell" => s("command"),
+        "Read" => {
+            let mut t = s("file_path");
+            if let Some(o) = input.get("offset").and_then(Value::as_u64) { t.push_str(&format!("  from line {o}")); }
+            if let Some(l) = input.get("limit").and_then(Value::as_u64) { t.push_str(&format!(", {l} lines")); }
+            t
+        }
+        "Edit" => format!("{}\n{}", s("file_path"), diff(str_of(input, "old_string"), str_of(input, "new_string"))),
+        "MultiEdit" => {
+            let edits = input["edits"].as_array().map(|a| a.iter().map(|e| diff(str_of(e, "old_string"), str_of(e, "new_string"))).collect::<Vec<_>>().join("\n  ⋯\n")).unwrap_or_default();
+            format!("{}\n{edits}", s("file_path"))
+        }
+        "Write" => format!("{}\n{}", s("file_path"), str_of(input, "content").lines().map(|l| format!("+ {l}")).collect::<Vec<_>>().join("\n")),
+        "Grep" | "Glob" => {
+            let mut t = s("pattern");
+            for k in ["path", "glob", "type"] { if !str_of(input, k).is_empty() { t.push_str(&format!("\n{k}: {}", str_of(input, k))); } }
+            t
+        }
+        "WebFetch" => format!("{}\n{}", s("url"), s("prompt")),
+        "WebSearch" => s("query"),
+        "Task" | "Agent" => format!("{}\n{}", s("description"), s("prompt")),
+        "TodoWrite" => input["todos"].as_array().map(|a| a.iter().map(|t| {
+            let mark = match str_of(t, "status") { "completed" => "[x]", "in_progress" => "[~]", _ => "[ ]" };
+            format!("{mark} {}", str_of(t, "content"))
+        }).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
+        _ => serde_json::to_string_pretty(input).unwrap_or_default(),
+    };
+    clip(body.trim(), 60)
 }
 
 fn first_line(s: &str, max: usize) -> String {
@@ -144,7 +275,10 @@ pub fn tool_label(name: &str, input: &Value) -> String {
         "Grep" => format!("Search {}", f("pattern")),
         "WebFetch" => format!("Fetch {}", f("url")),
         "WebSearch" => format!("Web search {}", f("query")),
-        "Task" | "Agent" => format!("Subagent: {}", f("description")),
+        "Task" | "Agent" => match str_of(input, "subagent_type") {
+            "" => format!("Subagent: {}", f("description")),
+            t => format!("Subagent {t}: {}", f("description")),
+        },
         "TodoWrite" => "Update the task list".into(),
         "Skill" => format!("Skill {}", f("skill")),
         _ => {
@@ -176,11 +310,34 @@ fn result_text(c: &Value) -> String {
 pub fn parse_claude(line: &str) -> Vec<Ev> {
     let Ok(j) = serde_json::from_str::<Value>(line) else { return vec![] };
     let mut out = vec![];
+    // Messages from inside a subagent name the call that started it.
+    let parent = j.get("parent_tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
     match str_of(&j, "type") {
         "system" if str_of(&j, "subtype") == "init" => {
             let id = str_of(&j, "session_id");
             if !id.is_empty() { out.push(Ev::Session(id.into())); }
+            let cat = catalog_of(&j);
+            if !cat.commands.is_empty() { out.push(Ev::Catalog(cat)); }
         }
+        "system" if str_of(&j, "subtype") == "task_started" && j["is_backgrounded"].as_bool() == Some(true) => {
+            let id = str_of(&j, "tool_use_id");
+            if !id.is_empty() { out.push(Ev::Background { id: id.into() }); }
+        }
+        "system" if str_of(&j, "subtype") == "task_notification" => {
+            let id = str_of(&j, "tool_use_id");
+            let status = str_of(&j, "status");
+            let summary = str_of(&j, "summary");
+            if !id.is_empty() {
+                let ok = status == "completed";
+                let note = if ok { "done".to_string() } else { status.replace('_', " ") };
+                out.push(Ev::TaskDone { id: id.into(), ok, note, output: clip(summary, 40) });
+            }
+        }
+        "system" if str_of(&j, "subtype") == "task_progress" => {
+            let (id, note) = (str_of(&j, "tool_use_id"), str_of(&j, "description"));
+            if !id.is_empty() && !note.is_empty() { out.push(Ev::Progress { id: id.into(), note: first_line(note, 80) }); }
+        }
+        "stream_event" if parent.is_some() => {}
         "stream_event" => {
             let e = &j["event"];
             match str_of(e, "type") {
@@ -192,8 +349,12 @@ pub fn parse_claude(line: &str) -> Vec<Ev> {
         "assistant" => {
             for c in j["message"]["content"].as_array().into_iter().flatten() {
                 match str_of(c, "type") {
-                    "text" => out.push(Ev::Text(str_of(c, "text").into())),
-                    "tool_use" => out.push(Ev::Tool { id: str_of(c, "id").into(), label: tool_label(str_of(c, "name"), &c["input"]) }),
+                    // A subagent's own words come back as its tool result.
+                    "text" if parent.is_none() => out.push(Ev::Text(str_of(c, "text").into())),
+                    "tool_use" => {
+                        let name = str_of(c, "name");
+                        out.push(Ev::Tool { id: str_of(c, "id").into(), label: tool_label(name, &c["input"]), kind: Kind::of(name), input: tool_input(name, &c["input"]), parent: parent.clone() });
+                    }
                     _ => {}
                 }
             }
@@ -207,10 +368,10 @@ pub fn parse_claude(line: &str) -> Vec<Ev> {
                 if err && text.contains("requested permissions") {
                     out.push(Ev::Denied { id, note: first_line(&text, 120) });
                 } else if err {
-                    out.push(Ev::ToolDone { id, ok: false, note: first_line(&text, 120) });
+                    out.push(Ev::ToolDone { id, ok: false, note: first_line(&text, 120), output: clip(&text, 40) });
                 } else {
                     let n = text.lines().count();
-                    out.push(Ev::ToolDone { id, ok: true, note: if n > 1 { format!("{n} lines") } else { first_line(&text, 80) } });
+                    out.push(Ev::ToolDone { id, ok: true, note: if n > 1 { format!("{n} lines") } else { first_line(&text, 80) }, output: clip(&text, 40) });
                 }
             }
         }
@@ -240,17 +401,20 @@ pub fn parse_codex(line: &str) -> Vec<Ev> {
             "agent_reasoning" => out.push(Ev::Thinking),
             "exec_command_begin" => {
                 let cmd = m["command"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                out.push(Ev::Tool { id, label: format!("$ {}", first_line(&cmd, 90)) });
+                out.push(Ev::Tool { id, label: format!("$ {}", first_line(&cmd, 90)), kind: Kind::Shell, input: clip(&cmd, 60), parent: None });
             }
             "exec_command_end" => {
                 let code = m["exit_code"].as_i64().unwrap_or(0);
-                out.push(Ev::ToolDone { id, ok: code == 0, note: if code == 0 { String::new() } else { format!("exit code {code}") } });
+                let output = [str_of(m, "stdout"), str_of(m, "stderr")].iter().filter(|s| !s.trim().is_empty()).copied().collect::<Vec<_>>().join("\n");
+                let output = if output.is_empty() { str_of(m, "aggregated_output").to_string() } else { output };
+                out.push(Ev::ToolDone { id, ok: code == 0, note: if code == 0 { String::new() } else { format!("exit code {code}") }, output: clip(&output, 40) });
             }
             "patch_apply_begin" => {
                 let files = m["changes"].as_object().map(|o| o.keys().map(|k| short_file(k)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                out.push(Ev::Tool { id, label: format!("Edit {files}") });
+                let list = m["changes"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
+                out.push(Ev::Tool { id, label: format!("Edit {files}"), kind: Kind::Edit, input: list, parent: None });
             }
-            "patch_apply_end" => out.push(Ev::ToolDone { id, ok: m["success"].as_bool().unwrap_or(true), note: String::new() }),
+            "patch_apply_end" => out.push(Ev::ToolDone { id, ok: m["success"].as_bool().unwrap_or(true), note: String::new(), output: clip(str_of(m, "stderr"), 40) }),
             "task_complete" => out.push(Ev::Done { ok: true, note: None, cost: None }),
             "error" => out.push(Ev::Done { ok: false, note: Some(first_line(str_of(m, "message"), 160)), cost: None }),
             _ => {}
@@ -263,22 +427,23 @@ pub fn parse_codex(line: &str) -> Vec<Ev> {
         ("thread.started", _) => out.push(Ev::Session(str_of(&j, "thread_id").into())),
         ("item.started", "reasoning") => out.push(Ev::Thinking),
         ("item.completed", "agent_message") => out.push(Ev::Text(str_of(item, "text").into())),
-        ("item.started", "command_execution") => out.push(Ev::Tool { id: iid, label: format!("$ {}", first_line(str_of(item, "command"), 90)) }),
+        ("item.started", "command_execution") => out.push(Ev::Tool { id: iid, label: format!("$ {}", first_line(str_of(item, "command"), 90)), kind: Kind::Shell, input: clip(str_of(item, "command"), 60), parent: None }),
         ("item.completed", "command_execution") => {
             let code = item["exit_code"].as_i64().unwrap_or(0);
             let ok = code == 0 && str_of(item, "status") != "failed";
             let note = if ok { String::new() } else { format!("exit code {code}") };
-            out.push(Ev::ToolDone { id: iid, ok, note });
+            out.push(Ev::ToolDone { id: iid, ok, note, output: clip(str_of(item, "aggregated_output"), 40) });
         }
         ("item.completed", "file_change") => {
             let files = item["changes"].as_array().map(|a| a.iter().map(|c| short_file(str_of(c, "path"))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            out.push(Ev::Tool { id: iid.clone(), label: format!("Edit {files}") });
-            out.push(Ev::ToolDone { id: iid, ok: str_of(item, "status") != "failed", note: String::new() });
+            let list = item["changes"].as_array().map(|a| a.iter().map(|c| format!("{} {}", str_of(c, "kind"), str_of(c, "path")).trim().to_string()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            out.push(Ev::Tool { id: iid.clone(), label: format!("Edit {files}"), kind: Kind::Edit, input: list, parent: None });
+            out.push(Ev::ToolDone { id: iid, ok: str_of(item, "status") != "failed", note: String::new(), output: String::new() });
         }
-        ("item.started", "mcp_tool_call") => out.push(Ev::Tool { id: iid, label: format!("{} {}", str_of(item, "server"), str_of(item, "tool")) }),
-        ("item.completed", "mcp_tool_call") => out.push(Ev::ToolDone { id: iid, ok: str_of(item, "status") != "failed", note: String::new() }),
-        ("item.started", "web_search") => out.push(Ev::Tool { id: iid, label: format!("Web search {}", first_line(str_of(item, "query"), 80)) }),
-        ("item.completed", "web_search") => out.push(Ev::ToolDone { id: iid, ok: true, note: String::new() }),
+        ("item.started", "mcp_tool_call") => out.push(Ev::Tool { id: iid, label: format!("{} {}", str_of(item, "server"), str_of(item, "tool")), kind: Kind::Other, input: clip(&serde_json::to_string_pretty(&item["arguments"]).unwrap_or_default(), 60), parent: None }),
+        ("item.completed", "mcp_tool_call") => out.push(Ev::ToolDone { id: iid, ok: str_of(item, "status") != "failed", note: String::new(), output: clip(&result_text(&item["result"]["content"]), 40) }),
+        ("item.started", "web_search") => out.push(Ev::Tool { id: iid, label: format!("Web search {}", first_line(str_of(item, "query"), 80)), kind: Kind::Web, input: str_of(item, "query").into(), parent: None }),
+        ("item.completed", "web_search") => out.push(Ev::ToolDone { id: iid, ok: true, note: String::new(), output: String::new() }),
         ("item.completed", "error") => out.push(Ev::Stderr(str_of(item, "message").into())),
         ("turn.completed", _) => out.push(Ev::Done { ok: true, note: None, cost: None }),
         ("turn.failed", _) => out.push(Ev::Done { ok: false, note: Some(first_line(str_of(&j["error"], "message"), 160)), cost: None }),
@@ -305,6 +470,9 @@ impl Run {
             .stdin(if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Its own process group, so stopping it also stops what it started.
+        #[cfg(unix)]
+        { use std::os::unix::process::CommandExt; c.process_group(0); }
         agents::apply_env(a, &mut c)?;
         let mut child = c.spawn()?;
         let (tx, rx) = mpsc::channel();
@@ -348,6 +516,14 @@ impl Run {
             let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &self.child.id().to_string()])
                 .stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).status();
         }
+        #[cfg(unix)]
+        {
+            extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+            // SAFETY: signals the process group started for this run.
+            unsafe { kill(-(self.child.id() as i32), 15); }
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe { kill(-(self.child.id() as i32), 9); }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -374,9 +550,9 @@ mod tests {
         let think = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}"#;
         assert_eq!(parse_claude(think), vec![Ev::Thinking]);
         let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test\n--quiet"}}]}}"#;
-        assert_eq!(parse_claude(tool), vec![Ev::Tool { id: "toolu_1".into(), label: "$ cargo test".into() }]);
+        assert_eq!(parse_claude(tool), vec![Ev::Tool { id: "toolu_1".into(), label: "$ cargo test".into(), kind: Kind::Shell, input: "cargo test\n--quiet".into(), parent: None }]);
         let res = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"1\thello\n2\t"}]}}"#;
-        assert_eq!(parse_claude(res), vec![Ev::ToolDone { id: "toolu_1".into(), ok: true, note: "2 lines".into() }]);
+        assert_eq!(parse_claude(res), vec![Ev::ToolDone { id: "toolu_1".into(), ok: true, note: "2 lines".into(), output: "1\thello\n2".into() }]);
         let denied = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":"Claude requested permissions to write to C:\\x\\out.txt, but you haven't granted it yet."}]}}"#;
         assert!(matches!(&parse_claude(denied)[..], [Ev::Denied { id, .. }] if id == "toolu_2"));
         let done = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.11,"session_id":"9f37e87f","num_turns":2}"#;
@@ -384,13 +560,41 @@ mod tests {
         assert!(parse_claude("not json").is_empty());
     }
 
+    // Shapes captured from Claude Code running a subagent.
+    #[test]
+    fn subagent_events() {
+        let start = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"description":"Read note.txt contents","subagent_type":"general-purpose","prompt":"Read note.txt"}}]},"parent_tool_use_id":null}"#;
+        assert!(matches!(&parse_claude(start)[..], [Ev::Tool { label, kind: Kind::Agent, parent: None, .. }] if label == "Subagent general-purpose: Read note.txt contents"));
+        let progress = r#"{"type":"system","subtype":"task_progress","task_id":"a6","tool_use_id":"toolu_A","description":"Reading note.txt","subagent_type":"general-purpose"}"#;
+        assert_eq!(parse_claude(progress), vec![Ev::Progress { id: "toolu_A".into(), note: "Reading note.txt".into() }]);
+        let inner = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_B","name":"Read","input":{"file_path":"note.txt"}}]},"parent_tool_use_id":"toolu_A"}"#;
+        assert!(matches!(&parse_claude(inner)[..], [Ev::Tool { parent: Some(p), .. }] if p == "toolu_A"));
+        let words = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The file says hello."}]},"parent_tool_use_id":"toolu_A"}"#;
+        assert!(parse_claude(words).is_empty(), "a subagent's words are not the main reply");
+        let delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}},"parent_tool_use_id":"toolu_A"}"#;
+        assert!(parse_claude(delta).is_empty());
+    }
+
+    #[test]
+    fn tool_details() {
+        let edit: Value = serde_json::from_str(r#"{"file_path":"src/a.rs","old_string":"let x = 1;","new_string":"let x = 2;\nlet y = 3;"}"#).unwrap();
+        assert_eq!(tool_input("Edit", &edit), "src/a.rs\n- let x = 1;\n+ let x = 2;\n+ let y = 3;");
+        let todo: Value = serde_json::from_str(r#"{"todos":[{"content":"Write tests","status":"completed"},{"content":"Ship","status":"pending"}]}"#).unwrap();
+        assert_eq!(tool_input("TodoWrite", &todo), "[x] Write tests\n[ ] Ship");
+        assert_eq!((Kind::of("Grep"), Kind::of("Write"), Kind::of("mcp__x__y")), (Kind::Search, Kind::Edit, Kind::Other));
+        let long: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        let c = clip(&long, 40);
+        assert_eq!(c.lines().count(), 41);
+        assert!(c.ends_with("… 10 more lines"));
+    }
+
     #[test]
     fn codex_stream() {
         assert_eq!(parse_codex(r#"{"type":"thread.started","thread_id":"t-1"}"#), vec![Ev::Session("t-1".into())]);
         assert_eq!(parse_codex(r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"ls -la","status":"in_progress"}}"#),
-            vec![Ev::Tool { id: "i1".into(), label: "$ ls -la".into() }]);
+            vec![Ev::Tool { id: "i1".into(), label: "$ ls -la".into(), kind: Kind::Shell, input: "ls -la".into(), parent: None }]);
         assert_eq!(parse_codex(r#"{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls","exit_code":2,"status":"failed"}}"#),
-            vec![Ev::ToolDone { id: "i1".into(), ok: false, note: "exit code 2".into() }]);
+            vec![Ev::ToolDone { id: "i1".into(), ok: false, note: "exit code 2".into(), output: String::new() }]);
         assert_eq!(parse_codex(r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Done."}}"#), vec![Ev::Text("Done.".into())]);
         assert!(matches!(&parse_codex(r#"{"type":"turn.completed","usage":{}}"#)[..], [Ev::Done { ok: true, .. }]));
         // older format
@@ -417,6 +621,36 @@ mod tests {
     }
 
     /// Runs the real `claude` CLI (costs a little usage). Run with:
+    #[test]
+    fn background_task_events() {
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"a4","tool_use_id":"toolu_A","description":"Read note.txt","subagent_type":"general-purpose","is_backgrounded":true}"#;
+        assert_eq!(parse_claude(started), vec![Ev::Background { id: "toolu_A".into() }]);
+        let done = r#"{"type":"system","subtype":"task_notification","task_id":"a4","tool_use_id":"toolu_A","status":"completed","summary":"I found note.txt."}"#;
+        assert_eq!(parse_claude(done), vec![Ev::TaskDone { id: "toolu_A".into(), ok: true, note: "done".into(), output: "I found note.txt.".into() }]);
+        let fg = r#"{"type":"system","subtype":"task_started","task_id":"a5","tool_use_id":"toolu_B","is_backgrounded":false}"#;
+        assert!(parse_claude(fg).is_empty());
+    }
+
+    #[test]
+    fn catalog_from_init() {
+        let init = r#"{"type":"system","subtype":"init","session_id":"s1","slash_commands":["ping","compact","doctor","dataviz"],"terminal_slash_commands":["doctor"],"agents":["Explore","Plan"],"skills":["dataviz"]}"#;
+        let evs = parse_claude(init);
+        assert_eq!(evs[0], Ev::Session("s1".into()));
+        let Ev::Catalog(c) = &evs[1] else { panic!("{evs:?}") };
+        assert_eq!((c.commands.len(), c.terminal.len(), c.agents.len(), c.skills.len()), (4, 1, 2, 1));
+    }
+
+    #[test]
+    #[ignore]
+    fn real_claude_catalog() {
+        let a = create("claude", "claude", NewAgent::default());
+        let t = std::time::Instant::now();
+        let c = fetch_catalog(&a, &std::env::temp_dir()).expect("a catalog");
+        println!("{} commands, {} subagents in {:?}", c.commands.len(), c.agents.len(), t.elapsed());
+        assert!(c.commands.iter().any(|x| x == "compact"));
+        assert!(c.agents.iter().any(|x| x == "Explore"));
+    }
+
     /// cargo test real_claude -- --ignored --nocapture
     #[test]
     #[ignore]

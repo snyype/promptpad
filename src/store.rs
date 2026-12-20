@@ -10,7 +10,11 @@ use std::sync::OnceLock;
 
 pub struct Paths {
     pub root: PathBuf,
+    /// Promptlates: the Markdown files a prompt is wrapped in.
     pub templates: PathBuf,
+    /// Where promptlates lived before 1.2.
+    legacy_templates: PathBuf,
+    pub sessions: PathBuf,
     pub profiles: PathBuf,
     pub agents: PathBuf,
     pub config: PathBuf,
@@ -30,7 +34,9 @@ pub fn paths() -> &'static Paths {
     P.get_or_init(|| {
         let root = std::env::var_os("PROMPTPAD_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".promptpad"));
         Paths {
-            templates: root.join("templates"),
+            templates: root.join("promptlates"),
+            legacy_templates: root.join("templates"),
+            sessions: root.join("sessions"),
             profiles: root.join("profiles"),
             agents: root.join("agents.json"),
             config: root.join("config.json"),
@@ -54,20 +60,24 @@ fn default_access() -> String { "edits".into() }
 pub struct Config {
     #[serde(default)]
     pub default_agent: Option<String>,
-    #[serde(default = "default_template")]
+    /// The active promptlate. Written as "activeTemplate" before 1.2.
+    #[serde(default = "default_template", rename = "activePromptlate", alias = "activeTemplate")]
     pub active_template: Option<String>,
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default)]
     pub active_project: Option<String>,
-    /// What an agent running inside pp may do: "read-only", "edits" or "full".
+    /// The active stack (a part of the active project), by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_stack: Option<String>,
+    /// What an agent running inside promptpad may do: "read-only", "edits" or "full".
     #[serde(default = "default_access")]
     pub access: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { default_agent: None, active_template: default_template(), mode: default_mode(), active_project: None, access: default_access() }
+        Config { default_agent: None, active_template: default_template(), mode: default_mode(), active_project: None, active_stack: None, access: default_access() }
     }
 }
 
@@ -98,11 +108,28 @@ pub struct AgentsDb {
     pub agents: Vec<Agent>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Project {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// Parts of the project that live in their own folders: an API, a UI, a service…
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stacks: Vec<Stack>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Stack {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    /// The promptlate chosen automatically when this stack is picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promptlate: Option<String>,
+}
+
+impl Project {
+    pub fn stack(&self, id: Option<&str>) -> Option<&Stack> { id.and_then(|i| self.stacks.iter().find(|s| s.id == i)) }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -196,6 +223,52 @@ For each finding give the file and line, why it matters, and a concrete fix. Ski
 {{prompt}}"),
 ];
 
+/// Promptlates for working on one stack of a project. Added once, in 1.2.
+const STACK_TEMPLATES: &[(&str, &str, &str)] = &[
+    ("api", "Backend/API stack: contracts, validation, errors, tests",
+"You are working on the {{stack}} stack (the API/backend) of {{project}}, in {{cwd}}.
+
+Think it through first, and use any skills or tools that fit.
+
+1. Find the routes, handlers, models and tests involved before changing anything.
+2. Keep the API contract stable. If it has to change, say what changes and who calls it (UI, other services).
+3. Validate input, handle errors with clear status codes, and don't leak internals in responses.
+4. Mind data access: migrations, transactions, N+1 queries, indexes.
+5. Add or update tests for the change, run them, and tell me what passed.
+
+## Task
+
+{{prompt}}"),
+    ("ui", "Frontend/UI stack: components, state, accessibility, visual check",
+"You are working on the {{stack}} stack (the UI/frontend) of {{project}}, in {{cwd}}.
+
+Think it through first, and use any skills or tools that fit (a browser to look at the result, design or accessibility skills).
+
+1. Find the components, styles, state and API calls involved before changing anything.
+2. Follow the existing component patterns and design tokens; don't add a new library without asking.
+3. Handle loading, empty and error states, and keep it usable by keyboard and screen reader.
+4. Check it works at mobile and desktop widths.
+5. Run the app or its tests and describe what you checked.
+
+## Task
+
+{{prompt}}"),
+    ("microservice", "One service among many: boundaries, contracts, resilience",
+"You are working on the {{stack}} service of {{project}}, in {{cwd}}. It is one service in a larger system.
+
+Think it through first, and use any skills or tools that fit.
+
+1. Work out what this service owns, and which services and queues it talks to, before changing anything.
+2. Keep its contracts (HTTP, events, messages) backward compatible, or say exactly what breaks for whom.
+3. Plan for failure: timeouts, retries, idempotency, and what happens when a dependency is down.
+4. Keep config in the environment, and log enough to debug it in production.
+5. Add or update tests (including contract tests if the project has them), run them, and report the result.
+
+## Task
+
+{{prompt}}"),
+];
+
 // ---- load / save ---------------------------------------------------------------
 
 /// Read a text file, dropping a UTF-8 byte-order mark (Notepad and
@@ -218,11 +291,23 @@ fn write_json<T: Serialize>(p: &Path, v: &T) {
 pub fn ensure() {
     let p = paths();
     let _ = fs::create_dir_all(&p.profiles);
+    // Before 1.2, promptlates were called templates and lived in templates/.
+    if !p.templates.exists() && p.legacy_templates.is_dir() {
+        let _ = fs::rename(&p.legacy_templates, &p.templates);
+    }
     if !p.templates.exists() {
         let _ = fs::create_dir_all(&p.templates);
         for (name, desc, body) in DEFAULT_TEMPLATES {
             save_template(name, desc, body);
         }
+    }
+    // Add the stack promptlates once, without bringing back ones you deleted.
+    let marker = p.templates.join(".stack-promptlates");
+    if !marker.exists() {
+        for (name, desc, body) in STACK_TEMPLATES {
+            if !p.templates.join(format!("{name}.md")).exists() { save_template(name, desc, body); }
+        }
+        let _ = fs::write(&marker, "The api, ui and microservice promptlates were added. Delete any you don't want.\n");
     }
 }
 
@@ -305,9 +390,9 @@ pub fn load_history(limit: usize) -> Vec<HistoryEntry> {
     lines[start..].iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// Wrap a prompt in a template. {{prompt}} marks where the prompt goes; without
-/// it the prompt is appended. {{cwd}}, {{project}} and {{date}} are filled in too.
-pub fn compose(prompt: &str, tpl: Option<&Template>, cwd: &str, project: Option<&str>) -> String {
+/// Wrap a prompt in a promptlate. {{prompt}} marks where the prompt goes; without
+/// it the prompt is appended. {{cwd}}, {{project}}, {{stack}} and {{date}} are filled in too.
+pub fn compose(prompt: &str, tpl: Option<&Template>, cwd: &str, project: Option<&str>, stack: Option<&str>) -> String {
     let prompt = prompt.trim_end();
     let Some(tpl) = tpl else { return prompt.to_string() };
     let project_name = project.map(|s| s.to_string()).unwrap_or_else(|| {
@@ -325,6 +410,7 @@ pub fn compose(prompt: &str, tpl: Option<&Template>, cwd: &str, project: Option<
                 "prompt" => { has_prompt = true; Some(prompt.to_string()) }
                 "cwd" => Some(cwd.to_string()),
                 "project" => Some(project_name.clone()),
+                "stack" => Some(stack.map(|s| s.to_string()).unwrap_or_else(|| project_name.clone())),
                 "date" => Some(date.clone()),
                 _ => None,
             };
@@ -383,11 +469,13 @@ mod tests {
     fn t(body: &str) -> Template { Template { name: "t".into(), description: String::new(), body: body.into(), file: PathBuf::new() } }
     #[test]
     fn compose_fills_or_appends() {
-        assert_eq!(compose("hi  \n", Some(&t("A\n{{prompt}}\nB")), "/x", None), "A\nhi\nB");
-        assert_eq!(compose("hi", Some(&t("Think.\n")), "/x", None), "Think.\n\nhi");
-        assert_eq!(compose("$& $1", Some(&t("<{{ prompt }}>")), "/x", None), "<$& $1>");
-        assert_eq!(compose("x", Some(&t("{{project}}|{{cwd}}|{{nope}}")), "/a/b", Some("Proj")), "Proj|/a/b|{{nope}}\n\nx");
-        assert_eq!(compose("plain", None, "/x", None), "plain");
+        assert_eq!(compose("hi  \n", Some(&t("A\n{{prompt}}\nB")), "/x", None, None), "A\nhi\nB");
+        assert_eq!(compose("hi", Some(&t("Think.\n")), "/x", None, None), "Think.\n\nhi");
+        assert_eq!(compose("$& $1", Some(&t("<{{ prompt }}>")), "/x", None, None), "<$& $1>");
+        assert_eq!(compose("x", Some(&t("{{project}}|{{cwd}}|{{nope}}")), "/a/b", Some("Proj"), None), "Proj|/a/b|{{nope}}\n\nx");
+        assert_eq!(compose("plain", None, "/x", None, None), "plain");
+        assert_eq!(compose("x", Some(&t("{{project}}/{{stack}}: {{prompt}}")), "/a/api", Some("Shop"), Some("api")), "Shop/api: x");
+        assert_eq!(compose("x", Some(&t("{{stack}}: {{prompt}}")), "/a/b", Some("Shop"), None), "Shop: x", "no stack: the project name");
     }
     #[test]
     fn dates() {
@@ -396,6 +484,9 @@ mod tests {
     }
     #[test]
     fn config_reads_older_format() {
+        let n: Config = serde_json::from_str(r#"{"activePromptlate":"api","activeStack":"web"}"#).unwrap();
+        assert_eq!((n.active_template.as_deref(), n.active_stack.as_deref()), (Some("api"), Some("web")));
+        assert!(serde_json::to_string(&n).unwrap().contains("\"activePromptlate\""));
         let c: Config = serde_json::from_str(r#"{"defaultAgent":"claude","activeTemplate":null,"mode":"headless"}"#).unwrap();
         assert_eq!(c.default_agent.as_deref(), Some("claude"));
         assert_eq!(c.active_template, None);

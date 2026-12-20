@@ -19,7 +19,7 @@ Bump the version by the weight of the change, following [Semantic Versioning](ht
 | Weight | Bump | Examples |
 |---|---|---|
 | **Patch** `x.y.Z` | bug fixes, small wording or style tweaks, performance | a key that misbehaved, a crash, a typo in help |
-| **Minor** `x.Y.0` | new features or options that keep everything working as before | a new command, key, template variable or agent type |
+| **Minor** `x.Y.0` | new features or options that keep everything working as before | a new command, key, promptlate variable or agent type |
 | **Major** `X.0.0` | anything that breaks existing use | changed or removed keys/commands, a `~/.promptpad` data format change without migration |
 
 Several changes since the last release take a single bump, the heaviest among them.
