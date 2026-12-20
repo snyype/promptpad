@@ -6,6 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static ENHANCED: AtomicBool = AtomicBool::new(false);
+static MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// Ask the terminal for mouse wheel events (Shift+drag still selects text).
+pub fn mouse(on: bool) {
+    if MOUSE.swap(on, Ordering::SeqCst) == on { return; }
+    let mut o = io::stdout();
+    let _ = if on { execute!(o, event::EnableMouseCapture) } else { execute!(o, event::DisableMouseCapture) };
+}
 
 pub fn enter() -> io::Result<()> {
     terminal::enable_raw_mode()?;
@@ -27,6 +35,7 @@ pub fn enter() -> io::Result<()> {
 
 pub fn leave() {
     let mut o = io::stdout();
+    mouse(false);
     if ENHANCED.swap(false, Ordering::SeqCst) { let _ = execute!(o, event::PopKeyboardEnhancementFlags); }
     #[cfg(not(windows))]
     let _ = execute!(o, event::DisableBracketedPaste);

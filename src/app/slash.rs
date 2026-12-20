@@ -80,7 +80,9 @@ pub(super) fn agent_commands(agent: &Agent, dir: &Path) -> Vec<Cmd> {
                     if name.starts_with("__") || HIDDEN.contains(&name.as_str()) || cat.terminal.contains(name) { continue; }
                     if out.iter().any(|c| c.name.eq_ignore_ascii_case(name)) { continue; }
                     let src = if cat.skills.contains(name) { Src::Skill(label.clone()) } else { Src::Agent(label.clone()) };
-                    out.push(Cmd { name: name.clone(), desc: describe(name, cat.skills.contains(name)), src });
+                    let theirs = cat.descs.get(name).or_else(|| name.split_once(':').and_then(|(_, n)| cat.descs.get(n))).filter(|d| !d.is_empty());
+                    let desc = theirs.cloned().unwrap_or_else(|| describe(name, cat.skills.contains(name)));
+                    out.push(Cmd { name: name.clone(), desc, src });
                 }
             }
         }
@@ -167,8 +169,14 @@ pub(super) enum Pick { None, Run(Cmd), Insert }
 impl Menu {
     /// Reload the agent's commands when the menu opens for a new agent or folder.
     pub fn load(&mut self, key: String, f: impl FnOnce() -> Vec<Cmd>) {
-        if self.loaded_for != key { self.cmds = f(); self.loaded_for = key; }
+        if self.loaded_for != key {
+            self.cmds = f();
+            self.loaded_for = key;
+            // So the editor can make /names stand out as they are typed.
+            crate::style::set_commands(self.cmds.iter().filter(|c| !c.ours()).map(|c| c.name.clone()).collect());
+        }
     }
+    pub fn cmds(&self) -> &[Cmd] { &self.cmds }
     /// Forget the agent's commands, so the next "/" reads them again.
     pub fn refresh(&mut self) { self.loaded_for.clear(); }
 
@@ -268,6 +276,27 @@ mod tests {
     }
 
     #[test]
+    fn cards_for_used_commands() {
+        let _g = crate::style::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cmds = vec![
+            Cmd { name: "dataviz".into(), desc: String::new(), src: Src::Skill("Claude Code".into()) },
+            Cmd { name: "review".into(), desc: String::new(), src: Src::Agent("Claude Code".into()) },
+            Cmd { name: "sessions".into(), desc: String::new(), src: Src::Ours },
+        ];
+        crate::style::set_commands(cmds.iter().map(|c| c.name.clone()).collect());
+        let used = used_in("chart it with /dataviz then /review it, /dataviz again, /sessions", &cmds);
+        assert_eq!(used.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["dataviz", "review"], "once each, not promptpad's own");
+        let rows: Vec<String> = cards(&used, 80).iter().map(|l| crate::style::strip(l)).collect();
+        assert_eq!(rows.len(), 3, "side by side: {rows:?}");
+        assert!(rows[0].contains(" skill ─╮") && rows[0].contains(" command ─╮"), "{rows:?}");
+        assert!(rows[1].contains("│ used: /dataviz") && rows[1].contains("│ used: /review"));
+        let w0: Vec<usize> = rows.iter().map(|l| l.chars().count()).collect();
+        assert!(w0.iter().all(|&n| n == w0[0]), "the box lines up: {w0:?}");
+        assert_eq!(cards(&used, 30).len(), 6, "a narrow screen stacks them");
+        crate::style::set_commands(vec![]);
+    }
+
+    #[test]
     fn fills_prompt_files() {
         assert_eq!(fill("Review $ARGUMENTS carefully.", "src/a.rs"), "Review src/a.rs carefully.");
         assert_eq!(fill("Compare $1 with $2.", "old new"), "Compare old with new.");
@@ -277,6 +306,7 @@ mod tests {
 
     #[test]
     fn typing_and_matching() {
+        let _g = crate::style::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ed = Editor::new("/rev");
         assert_eq!(typed(&ed).as_deref(), Some("rev"));
         ed.set_text("/review src");
@@ -377,8 +407,10 @@ pub(super) fn subagents(agent: &Agent, dir: &Path) -> Vec<Sub> {
         _ => ["general-purpose", "Explore", "Plan"].iter().map(|s| s.to_string()).collect(),
     };
     for n in names {
+        let theirs = cached(agent, dir).and_then(|(_, c)| c.agent_descs.get(&n).cloned()).filter(|d| !d.is_empty());
         let d = builtin(&n);
-        out.push(Sub { desc: if d.is_empty() { "from a plugin or your settings".into() } else { d.into() }, name: n, file: None });
+        let desc = theirs.unwrap_or_else(|| if d.is_empty() { "from a plugin or your settings".into() } else { d.into() });
+        out.push(Sub { desc, name: n, file: None });
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|s| seen.insert(s.name.to_lowercase()));
@@ -480,8 +512,12 @@ pub(super) fn cached(agent: &Agent, dir: &Path) -> Option<(u64, session::Catalog
 
 pub(super) fn save_catalog(agent: &Agent, dir: &Path, cat: &session::Catalog) {
     let mut f = read_cache(agent);
-    if f.folders.get(&folder_key(dir)).is_some_and(|(_, c)| c == cat) { return; }
-    f.folders.insert(folder_key(dir), (store::now_ms(), cat.clone()));
+    // The handshake brings descriptions, the startup line the skill and terminal lists: keep both.
+    let mut merged = f.folders.get(&folder_key(dir)).map(|(_, c)| c.clone()).unwrap_or_default();
+    let before = merged.clone();
+    merged.merge(cat);
+    if f.folders.contains_key(&folder_key(dir)) && merged == before { return; }
+    f.folders.insert(folder_key(dir), (store::now_ms(), merged));
     let p = cache_path(agent);
     if let Some(d) = p.parent() { let _ = fs::create_dir_all(d); }
     if let Ok(s) = serde_json::to_string(&f) { let _ = fs::write(p, s); }
@@ -510,4 +546,46 @@ pub(super) fn refresh_in_background(agent: &Agent, dir: &Path) {
         if let Some(cat) = session::fetch_catalog(&agent, &dir) { save_catalog(&agent, &dir, &cat); }
         if let Ok(mut busy) = BUSY.lock() { busy.retain(|k| *k != key); }
     });
+}
+
+/// The agent's commands and skills a prompt mentions, in order, once each.
+pub(super) fn used_in<'a>(text: &str, cmds: &'a [Cmd]) -> Vec<&'a Cmd> {
+    let mut out: Vec<&Cmd> = vec![];
+    for (a, z) in crate::style::command_spans(text) {
+        let name = text[a + 1..z].to_lowercase();
+        if let Some(c) = cmds.iter().find(|c| !c.ours() && c.name.to_lowercase() == name) {
+            if !out.iter().any(|x| std::ptr::eq(*x, c)) { out.push(c); }
+        }
+    }
+    out
+}
+
+/// Cards for the commands and skills a prompt uses: "used: /name" in a thin
+/// box, with "skill" or "command" on the top-right of the border. Side by side,
+/// wrapping onto more rows when they don't fit.
+pub(super) fn cards(used: &[&Cmd], w: usize) -> Vec<String> {
+    let mut rows: Vec<[String; 3]> = vec![];
+    let mut line: [String; 3] = Default::default();
+    let mut line_w = 0;
+    for c in used {
+        let (badge, paint): (&str, fn(&str) -> String) = match c.src { Src::Skill(_) => ("skill", green), _ => ("command", yellow) };
+        let name: String = format!("/{}", c.name).chars().take(34).collect();
+        let inner = ("used: ".len() + name.chars().count() + 2).max(badge.len() + 6);
+        let cw = inner + 2;
+        if line_w > 0 && line_w + 1 + cw > w {
+            rows.push(std::mem::take(&mut line));
+            line_w = 0;
+        }
+        let gap = if line_w > 0 { " " } else { "" };
+        let top = format!("{gap}{}{}{}", gray(&format!("╭{} ", "─".repeat(inner - badge.len() - 3))), paint(badge), gray(" ─╮"));
+        let pad = inner - 2 - "used: ".len() - name.chars().count();
+        let mid = format!("{gap}{} {}{}{} {}", gray("│"), gray("used: "), bold(&cyan(&name)), " ".repeat(pad), gray("│"));
+        let bot = format!("{gap}{}", gray(&format!("╰{}╯", "─".repeat(inner))));
+        line[0].push_str(&top);
+        line[1].push_str(&mid);
+        line[2].push_str(&bot);
+        line_w += gap.len() + cw;
+    }
+    if line_w > 0 { rows.push(line); }
+    rows.into_iter().flatten().collect()
 }

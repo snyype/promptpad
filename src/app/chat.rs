@@ -68,6 +68,9 @@ struct Chat {
     sel: Option<usize>,
     /// Scroll so the highlighted tool call shows, on the next draw.
     follow: bool,
+    /// Requests from Claude waiting for the user, oldest first.
+    asks: Vec<session::Ask>,
+    pick: Pick,
     /// The subagents panel on the right (F2 hides it).
     panel: bool,
 }
@@ -99,6 +102,8 @@ impl Chat {
 
     /// The agent has ended: nothing it started is still running.
     fn settle(&mut self) {
+        self.asks.clear();
+        self.pick = Pick::default();
         for e in &mut self.entries {
             if let Entry::Tool(t) = e {
                 if matches!(t.state, ToolState::Running) { t.finish(ToolState::Stopped); }
@@ -147,6 +152,11 @@ impl Chat {
     fn apply(&mut self, ev: Ev) {
         match ev {
             Ev::Session(id) => self.session = Some(id),
+            Ev::Ask(a) => {
+                if let Some(t) = self.tool_mut(&a.tool_use_id) { t.now = "waiting for you".into(); }
+                self.asks.push(a);
+                self.scroll_up = 0;
+            }
             Ev::Catalog(cat) => {
                 slash::save_catalog(&self.agent, Path::new(&self.dir), &cat);
                 self.menu.refresh();
@@ -204,6 +214,7 @@ impl Chat {
                 if let Some(t) = self.tool_mut(&id) { t.now = note; }
             }
             Ev::ToolDone { id, ok, note, output } => match self.tool_mut(&id) {
+                Some(t) if matches!(t.state, ToolState::Denied) => { if t.output.is_empty() { t.output = output; } }
                 Some(t) => {
                     // A background subagent's call returns at once; it isn't done yet.
                     if ok && t.kind == Kind::Agent && (t.background || output.starts_with("Async agent launched")) {
@@ -295,9 +306,10 @@ impl Chat {
                     let n = lines.len();
                     let shown = if n > MAX_YOU_LINES { MAX_YOU_LINES - 1 } else { n };
                     for (i, l) in lines.iter().take(shown).enumerate() {
-                        out.push(format!("{}{}", if i == 0 { cyan("› ") } else { "  ".into() }, bold(l)));
+                        out.push(format!("{}{}", if i == 0 { cyan("› ") } else { "  ".into() }, bold(&hl(l))));
                     }
                     if n > shown { out.push(gray(&format!("  … {} more lines", n - shown))); }
+                    for l in slash::cards(&slash::used_in(t, self.menu.cmds()), w - 2) { out.push(format!("  {l}")); }
                 }
                 Entry::Reply { text, .. } => {
                     let mut code = false;
@@ -406,6 +418,13 @@ impl Chat {
     fn render(&mut self) -> Screen {
         let (w, h) = term::size();
         let ww = w.saturating_sub(1);
+        // The command list: for the / menu, the highlighting and the cards.
+        let (agent, dir) = (self.agent.clone(), self.dir.clone());
+        self.menu.load(format!("{}|{dir}|{}", agent.id, slash::cache_stamp(&agent)), || {
+            let mut v = slash::ours(slash::CHAT);
+            v.extend(slash::agent_commands(&agent, Path::new(&dir)));
+            v
+        });
         let state = if self.running() {
             yellow(&format!("● working {}", took(self.turn_start.elapsed())))
         } else if self.blocked {
@@ -424,7 +443,10 @@ impl Chat {
         let subs_note = if !side && running > 0 { magenta(&format!("◆ {running} subagent{} running   ", if running == 1 { "" } else { "s" })) } else { String::new() };
         let mut rows = vec![header(&title, &format!("{subs_note}{acc}   {state}"), ww), rule(ww)];
 
-        let eh = self.ed.lines.len().clamp(2, (h / 4).max(2));
+        // While Claude waits for an answer, its request takes the message box's place.
+        let (ask_lines, ask_cur) = self.ask_rows(ww);
+        let asking = !ask_lines.is_empty();
+        let eh = if asking { ask_lines.len().saturating_sub(1).clamp(1, (h / 2).max(1)) } else { self.ed.lines.len().clamp(2, (h / 4).max(2)) };
         let room = h.saturating_sub(5 + eh).max(1);
         let (lines, sel_lines) = self.transcript(tw);
         let max_up = lines.len().saturating_sub(room);
@@ -451,7 +473,25 @@ impl Chat {
             }
         }
 
-        let label = if self.scroll_up > 0 { yellow(&format!(" ↓ {} more lines below (PgDn) ", self.scroll_up)) } else { String::new() };
+        if asking {
+            let top = rows.len();
+            for l in ask_lines.into_iter().take(eh + 1) { rows.push(l); }
+            let question = self.asking().is_some_and(|a| a.is_question());
+            let multi = self.asking().is_some_and(|a| questions(a).get(self.pick.q).is_some_and(|q| q.multi));
+            let hints: Vec<(&str, &str)> = if question {
+                let mut v = vec![("↑/↓", "choose")];
+                if multi { v.push(("Space", "tick")); }
+                v.extend([("Enter", "answer"), ("←/→", "questions"), ("Esc", "dismiss"), (("wheel / PgUp", "scroll"))]);
+                v
+            } else {
+                vec![("↑/↓", "choose"), ("1-3", "pick"), ("Enter", "answer"), ("Esc", "no"), (("wheel / PgUp", "scroll"))]
+            };
+            let st = self.status.as_ref().filter(|s| s.2.elapsed() < Duration::from_secs(5)).map(|s| (s.0.clone(), s.1));
+            rows.extend(footer(&st, ww, &hints, &gray("Claude is waiting for you")));
+            return Screen { rows, cursor: ask_cur.map(|(x, y)| (x, top + y)) };
+        }
+
+        let label = if self.scroll_up > 0 { yellow(&format!(" ↓ {} more lines below (wheel, PgDn or End) ", self.scroll_up)) } else { String::new() };
         let tip = if self.running() { "type your next message while it works " } else { "Enter adds a line, Ctrl+S sends " };
         rows.push(join_lr(&format!("{}{label}", gray("── message ")), &gray(tip), ww, '─'));
 
@@ -472,12 +512,6 @@ impl Chat {
         }
 
         if slash::typed(&self.ed).is_some() {
-            let (agent, dir) = (self.agent.clone(), self.dir.clone());
-            self.menu.load(format!("{}|{dir}|{}", agent.id, slash::cache_stamp(&agent)), || {
-                let mut v = slash::ours(slash::CHAT);
-                v.extend(slash::agent_commands(&agent, Path::new(&dir)));
-                v
-            });
             let menu = self.menu.rows(&self.ed, ww);
             slash::overlay(&mut rows, menu, top - 1);
         }
@@ -487,11 +521,11 @@ impl Chat {
         let hints: Vec<(&str, &str)> = if self.sel.is_some() {
             vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("Esc", "back to typing")]
         } else if self.panel && self.subagents().iter().any(|t| matches!(t.state, ToolState::Running)) && self.running() {
-            vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), ("PgUp/PgDn", "scroll"), ("^O", "access")]
+            vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), (("wheel / PgUp", "scroll")), ("^O", "access")]
         } else if self.running() {
-            vec![("Esc", "stop"), ("^↑", "tool calls"), ("PgUp/PgDn", "scroll"), ("^O", "access"), ("^S", "send when done")]
+            vec![("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^O", "access"), ("^S", "send when done")]
         } else {
-            let mut v = vec![("^S", "send"), ("/", "commands"), ("^↑", "tool calls"), ("^O", "access"), ("PgUp/PgDn", "scroll")];
+            let mut v = vec![("^S", "send"), ("/", "commands"), ("^↑", "tool calls"), ("^O", "access"), (("wheel / PgUp", "scroll"))];
             if can_take { v.push(("^T", "open in the agent")); }
             v.push(("Esc", "back to promptpad"));
             v
@@ -501,6 +535,228 @@ impl Chat {
         Screen { rows, cursor: Some((2 + v.cx, top + v.cy)) }
     }
 }
+
+// ---- Claude asking: approvals and questions ------------------------------------------
+
+/// Where the user is in answering the first waiting request.
+#[derive(Default)]
+struct Pick {
+    /// The question shown (questions only).
+    q: usize,
+    /// The highlighted option.
+    sel: usize,
+    /// Ticked options, per question.
+    chosen: Vec<Vec<usize>>,
+    /// Typed answers ("Other"), per question; for approvals, what to tell Claude instead.
+    other: Vec<String>,
+}
+
+struct Question { text: String, header: String, multi: bool, options: Vec<(String, String)> }
+
+fn questions(a: &session::Ask) -> Vec<Question> {
+    let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    a.input["questions"].as_array().into_iter().flatten().map(|q| Question {
+        text: s(q, "question"),
+        header: s(q, "header"),
+        multi: q["multiSelect"].as_bool().unwrap_or(false),
+        options: q["options"].as_array().into_iter().flatten().map(|o| (s(o, "label"), s(o, "description"))).collect(),
+    }).collect()
+}
+
+/// The approval choices: Yes, Yes and don't ask again (when Claude offers a rule), No.
+fn approval_options(a: &session::Ask) -> Vec<String> {
+    let mut v = vec!["Yes".to_string()];
+    let rules = a.rules();
+    if !rules.is_empty() { v.push(format!("Yes, and don't ask again for {}", rules.join(", "))); }
+    v.push("No, and tell Claude what to do instead".into());
+    v
+}
+
+/// "run a command", "edit src/app.rs" …
+fn wants_to(a: &session::Ask) -> String {
+    let f = |k: &str| a.input.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    match a.tool.as_str() {
+        "Bash" | "PowerShell" => "run a command".into(),
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => format!("edit {}", Path::new(&f("file_path")).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "a file".into())),
+        "WebFetch" => "fetch a web page".into(),
+        "WebSearch" => "search the web".into(),
+        t => format!("use {t}"),
+    }
+}
+
+impl Chat {
+    fn asking(&self) -> Option<&session::Ask> { self.asks.first() }
+
+    fn menu_open(&self) -> bool { !self.menu.rows(&self.ed, 80).is_empty() }
+
+    /// Lines for the request panel, in place of the message box, and the cursor in it.
+    fn ask_rows(&self, w: usize) -> (Vec<String>, Option<(usize, usize)>) {
+        let Some(a) = self.asking() else { return (vec![], None) };
+        let p = &self.pick;
+        let waiting = if self.asks.len() > 1 { format!(" {} waiting ", self.asks.len()) } else { String::new() };
+        let mut out = vec![];
+        let mut cursor = None;
+        let tw = w.saturating_sub(6).max(10);
+        if a.is_question() {
+            let qs = questions(a);
+            let Some(q) = qs.get(p.q) else { return (vec![], None) };
+            let tabs = if qs.len() > 1 {
+                qs.iter().enumerate().map(|(i, x)| {
+                    let name = if x.header.is_empty() { format!("{}", i + 1) } else { x.header.clone() };
+                    let done = p.chosen.get(i).is_some_and(|c| !c.is_empty()) || p.other.get(i).is_some_and(|o| !o.trim().is_empty());
+                    let name = if done { format!("✓ {name}") } else { name };
+                    if i == p.q { inv(&format!(" {name} ")) } else { gray(&format!(" {name} ")) }
+                }).collect::<Vec<_>>().join(" ")
+            } else { String::new() };
+            out.push(join_lr(&format!("{} ", magenta("── ? Claude asks")), &format!("{tabs}{}", gray(&format!("{waiting}──"))), w, '─'));
+            for l in wrap_plain(&q.text, tw) { out.push(format!("  {}", bold(&l))); }
+            if q.multi { out.push(gray("  pick any: Space ticks, Enter goes on")); }
+            let label_w = q.options.iter().map(|o| o.0.chars().count()).max().unwrap_or(5).max(6).min(30) + 2;
+            let chosen = p.chosen.get(p.q).cloned().unwrap_or_default();
+            for (i, (label, desc)) in q.options.iter().enumerate() {
+                let on = i == p.sel;
+                let mark = if q.multi { if chosen.contains(&i) { green("[x]") } else { gray("[ ]") } } else if on { cyan("(•)") } else { gray("( )") };
+                let lab = fit(label, label_w);
+                let room = w.saturating_sub(label_w + 10);
+                let d: String = desc.chars().take(room).collect();
+                out.push(format!("{}{mark} {} {}", if on { cyan("› ") } else { "  ".into() }, if on { bold(&cyan(&lab)) } else { lab }, gray(&d)));
+            }
+            // "Other": type your own answer.
+            let i = q.options.len();
+            let on = p.sel == i;
+            let typed = p.other.get(p.q).cloned().unwrap_or_default();
+            let mark = if q.multi { if !typed.trim().is_empty() { green("[x]") } else { gray("[ ]") } } else if on { cyan("(•)") } else { gray("( )") };
+            let text = if typed.is_empty() && !on { gray("Other: type your own answer") } else if typed.is_empty() { gray("Other: start typing…") } else { format!("{} {typed}", gray("Other:")) };
+            out.push(format!("{}{mark} {text}", if on { cyan("› ") } else { "  ".into() }));
+            if on { cursor = Some((6 + "Other: ".len() + typed.chars().count(), out.len() - 1)); }
+        } else {
+            out.push(join_lr(&format!("{} ", yellow(&format!("── ! Claude wants to {}", wants_to(a)))), &gray(&format!("{waiting}──")), w, '─'));
+            let shown = session::tool_input(&a.tool, &a.input);
+            let lines: Vec<&str> = shown.lines().collect();
+            for (i, raw) in lines.iter().take(6).enumerate() {
+                for l in wrap_plain(raw, tw).into_iter().take(3) {
+                    out.push(match a.tool.as_str() {
+                        "Bash" | "PowerShell" if i == 0 => format!("  {} {}", gray("$"), bold(&l)),
+                        _ if raw.starts_with("- ") => format!("  {}", red(&l)),
+                        _ if raw.starts_with("+ ") => format!("  {}", green(&l)),
+                        _ if i == 0 => format!("  {}", bold(&l)),
+                        _ => format!("  {l}"),
+                    });
+                }
+            }
+            if lines.len() > 6 { out.push(gray(&format!("  … {} more lines", lines.len() - 6))); }
+            if !a.desc.is_empty() { out.push(gray(&format!("  {}", a.desc.chars().take(tw).collect::<String>()))); }
+            let opts = approval_options(a);
+            let no = opts.len() - 1;
+            for (i, o) in opts.iter().enumerate() {
+                let on = i == p.sel;
+                let typed = p.other.first().cloned().unwrap_or_default();
+                let text = if i == no && on { format!("{}{}", o, if typed.is_empty() { gray(": type here, or just Enter") } else { format!(": {typed}") }) } else { o.clone() };
+                let text: String = if vlen(&text) > tw { fit(&text, tw) } else { text };
+                out.push(format!("{}{} {}", if on { cyan("› ") } else { "  ".into() }, gray(&format!("{}.", i + 1)), if on { bold(&text) } else { text }));
+                if i == no && on { cursor = Some((5 + o.chars().count() + 2 + typed.chars().count(), out.len() - 1)); }
+            }
+        }
+        (out, cursor)
+    }
+
+    /// A key while Claude is waiting. Returns what to send back, once the user has decided.
+    fn ask_key(&mut self, k: &Key) -> Option<Answer> {
+        let a = self.asking()?.clone();
+        let p = &mut self.pick;
+        if a.is_question() {
+            let qs = questions(&a);
+            let n = qs.len();
+            if p.chosen.len() < n { p.chosen.resize(n, vec![]); p.other.resize(n, String::new()); }
+            let q = &qs[p.q.min(n - 1)];
+            let count = q.options.len() + 1;
+            let on_other = p.sel == q.options.len();
+            match k.k {
+                K::Esc => return Some(Answer::Dismiss),
+                K::Up => p.sel = (p.sel + count - 1) % count,
+                K::Down | K::Tab => p.sel = (p.sel + 1) % count,
+                K::Left if !on_other || p.other[p.q].is_empty() => { if p.q > 0 { p.q -= 1; p.sel = 0; } }
+                K::Right if !on_other || p.other[p.q].is_empty() => { if p.q + 1 < n { p.q += 1; p.sel = 0; } }
+                K::Char(' ') if q.multi && !on_other => {
+                    let c = &mut p.chosen[p.q];
+                    if let Some(i) = c.iter().position(|&x| x == p.sel) { c.remove(i); } else { c.push(p.sel); }
+                }
+                K::Char(ch) if on_other && !k.ctrl && !k.alt => p.other[p.q].push(ch),
+                K::Paste(ref s) if on_other => p.other[p.q].push_str(&s.replace(['\r', '\n'], " ")),
+                K::Backspace if on_other => { p.other[p.q].pop(); }
+                K::Enter => {
+                    if !q.multi && !on_other { p.chosen[p.q] = vec![p.sel]; p.other[p.q].clear(); }
+                    if !q.multi && on_other { p.chosen[p.q].clear(); }
+                    let answered = |i: usize| !p.chosen[i].is_empty() || !p.other[i].trim().is_empty();
+                    if !answered(p.q) { return None; }
+                    // Next unanswered question, or send them all.
+                    if let Some(next) = (0..n).find(|&i| !answered(i)) { p.q = next; p.sel = 0; return None; }
+                    let mut answers = serde_json::Map::new();
+                    for (i, q) in qs.iter().enumerate() {
+                        let mut picked: Vec<String> = p.chosen[i].iter().filter_map(|&j| q.options.get(j).map(|o| o.0.clone())).collect();
+                        if !p.other[i].trim().is_empty() { picked.push(p.other[i].trim().to_string()); }
+                        answers.insert(q.text.clone(), serde_json::Value::String(picked.join(", ")));
+                    }
+                    return Some(Answer::Questions(answers));
+                }
+                _ => {}
+            }
+            None
+        } else {
+            let opts = approval_options(&a);
+            let no = opts.len() - 1;
+            if p.other.is_empty() { p.other.push(String::new()); }
+            match k.k {
+                K::Esc => return Some(Answer::No(String::new())),
+                K::Up => p.sel = (p.sel + opts.len() - 1) % opts.len(),
+                K::Down | K::Tab => p.sel = (p.sel + 1) % opts.len(),
+                K::Char(c) if p.sel != no && c.is_ascii_digit() && !k.ctrl => {
+                    let i = (c as usize).wrapping_sub('1' as usize);
+                    if i < opts.len() { p.sel = i; if i != no { return Some(if i == 0 { Answer::Yes } else { Answer::Always }); } }
+                }
+                K::Char(c) if p.sel == no && !k.ctrl && !k.alt => p.other[0].push(c),
+                K::Paste(ref s) if p.sel == no => p.other[0].push_str(&s.replace(['\r', '\n'], " ")),
+                K::Backspace if p.sel == no => { p.other[0].pop(); }
+                K::Enter => return Some(match p.sel {
+                    0 => Answer::Yes,
+                    i if i == no => Answer::No(p.other[0].trim().to_string()),
+                    _ => Answer::Always,
+                }),
+                _ => {}
+            }
+            None
+        }
+    }
+
+    /// Send the answer to Claude and move on to the next request.
+    fn answer(&mut self, ans: Answer) {
+        if self.asks.is_empty() { return; }
+        let a = self.asks.remove(0);
+        self.pick = Pick::default();
+        let Some(run) = self.run.as_ref() else { return };
+        match ans {
+            Answer::Yes => run.allow(&a, a.input.clone(), false),
+            Answer::Always => {
+                run.allow(&a, a.input.clone(), true);
+                self.say(format!("Allowed. Claude won't ask again for {}.", a.rules().join(", ")), false);
+            }
+            Answer::No(why) => {
+                let msg = if why.is_empty() { "The user said no to this. Don't try it another way; ask what they want instead.".to_string() } else { format!("The user said no to this, and said: {why}") };
+                run.deny(&a, &msg);
+            }
+            Answer::Questions(answers) => {
+                let mut input = a.input.clone();
+                let summary = answers.iter().map(|(q, v)| format!("{} → {}", q, v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("  ·  ");
+                input["answers"] = serde_json::Value::Object(answers);
+                run.allow(&a, input, false);
+                self.entries.push(Entry::Note(format!("you answered: {summary}")));
+            }
+            Answer::Dismiss => run.deny(&a, "The user dismissed the question without answering. Carry on with sensible defaults, or ask in plain text."),
+        }
+    }
+}
+
+enum Answer { Yes, Always, No(String), Questions(serde_json::Map<String, serde_json::Value>), Dismiss }
 
 const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -647,8 +903,9 @@ impl App {
             agent, dir, place,
             session: None, run: None, eof: false, got_done: false, thinking: false, blocked: false,
             turn_start: Instant::now(), entries: vec![], stderr: vec![], ed: Editor::new(""),
-            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, follow: false, panel: true,
+            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, follow: false, panel: true, asks: vec![], pick: Pick::default(),
         };
+        term::mouse(true);
         c.send(first);
         'chat: loop {
             c.pump();
@@ -657,6 +914,36 @@ impl App {
             let wait = if c.running() { Duration::from_millis(80) } else { TICK };
             for k in input::read_keys(wait)? {
                 let page = term::size().1.saturating_sub(10).max(3);
+                // Scrolling through the conversation works everywhere in the chat.
+                let empty = c.ed.is_empty() && c.ed.lines.len() == 1;
+                let scroll = match k.k {
+                    K::WheelUp => Some(3isize),
+                    K::WheelDown => Some(-3),
+                    K::Up if empty && !k.ctrl && !k.alt && c.sel.is_none() && c.asking().is_none() && !c.menu_open() => Some(1),
+                    K::Down if empty && !k.ctrl && !k.alt && c.sel.is_none() && c.asking().is_none() && !c.menu_open() => Some(-1),
+                    K::Home if (k.ctrl || empty) && c.asking().is_none() => Some(isize::MAX),
+                    K::End if (k.ctrl || empty) && c.asking().is_none() => Some(isize::MIN),
+                    _ => None,
+                };
+                if let Some(n) = scroll {
+                    c.scroll_up = match n {
+                        isize::MAX => usize::MAX / 2,
+                        isize::MIN => 0,
+                        n if n > 0 => c.scroll_up.saturating_add(n as usize),
+                        n => c.scroll_up.saturating_sub(n.unsigned_abs()),
+                    };
+                    continue;
+                }
+                // Claude is waiting: keys answer it (scrolling and quitting still work).
+                if c.asking().is_some() {
+                    match k.k {
+                        K::PageUp => c.scroll_up += page,
+                        K::PageDown => c.scroll_up = c.scroll_up.saturating_sub(page),
+                        K::Char('q') if k.ctrl => { c.stop(); break 'chat; }
+                        _ => if let Some(ans) = c.ask_key(&k) { c.answer(ans); },
+                    }
+                    continue;
+                }
                 // Choosing tool calls: Ctrl+↑/↓ move, Enter or →/← open and close, Esc stops choosing.
                 match (&k.k, k.ctrl && !k.alt) {
                     (K::Up, true) => { c.step_tool(-1); continue; }
@@ -719,6 +1006,7 @@ impl App {
                         if self.external(&note, false, || agents::spawn_inherit(&a, args, Path::new(&d)).map(|_| ()))? {
                             c.entries.push(Entry::Note(format!("Continued in {}. Messages here pick up from there.", c.agent.label)));
                         }
+                        term::mouse(true);
                     }
                     K::F(2) => {
                         c.panel = !c.panel;
@@ -732,6 +1020,7 @@ impl App {
                 }
             }
         }
+        term::mouse(false);
         let turns = c.sent;
         self.set_status(format!("Back from {} ({turns} message{}). Ctrl+R shows history.", c.agent.label, if turns == 1 { "" } else { "s" }), false);
         Ok(())
@@ -758,7 +1047,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, follow: false, panel: true,
+            menu: slash::Menu::default(), sel: None, follow: false, panel: true, asks: vec![], pick: Pick::default(),
         }
     }
 
@@ -818,6 +1107,79 @@ mod tests {
         assert!(p.iter().all(|l| vlen(l) <= 36), "fits its width");
         let small: Vec<String> = c.subagent_panel(36, 6).iter().map(|l| strip(l)).collect();
         assert!(small.len() <= 6 && small.iter().any(|l| l.starts_with("+ 1 more")), "{small:?}");
+    }
+
+    fn key(k: K) -> Key { Key::new(k) }
+
+    fn ask(tool: &str, input: serde_json::Value, suggestions: serde_json::Value) -> session::Ask {
+        session::Ask { request_id: "r".into(), tool: tool.into(), input, desc: String::new(), suggestions, tool_use_id: "t".into() }
+    }
+
+    #[test]
+    fn answering_questions() {
+        let mut c = chat();
+        let input = serde_json::json!({ "questions": [
+            { "question": "Which color?", "header": "Color", "multiSelect": false, "options": [{ "label": "Red", "description": "" }, { "label": "Blue", "description": "" }] },
+            { "question": "Which sizes?", "header": "Size", "multiSelect": true, "options": [{ "label": "S", "description": "" }, { "label": "M", "description": "" }, { "label": "L", "description": "" }] }
+        ]});
+        c.asks.push(ask("AskUserQuestion", input, serde_json::Value::Null));
+        assert!(c.ask_key(&key(K::Down)).is_none());
+        assert!(c.ask_key(&key(K::Enter)).is_none(), "Blue chosen; on to the next question");
+        assert_eq!(c.pick.q, 1);
+        assert!(c.ask_key(&key(K::Enter)).is_none(), "nothing ticked yet");
+        c.ask_key(&key(K::Char(' ')));
+        c.ask_key(&key(K::Down)); c.ask_key(&key(K::Down));
+        c.ask_key(&key(K::Char(' ')));
+        c.ask_key(&key(K::Down));
+        for ch in "XL".chars() { c.ask_key(&key(K::Char(ch))); }
+        let Some(Answer::Questions(a)) = c.ask_key(&key(K::Enter)) else { panic!("answers sent") };
+        assert_eq!(a["Which color?"], "Blue");
+        assert_eq!(a["Which sizes?"], "S, L, XL");
+        let rows: Vec<String> = c.ask_rows(80).0.iter().map(|l| strip(l)).collect();
+        assert!(rows[0].contains("Claude asks") && rows[0].contains("✓ Color"), "{rows:?}");
+    }
+
+    #[test]
+    fn approving_tool_calls() {
+        let mut c = chat();
+        let rules = serde_json::json!([{ "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "npm test *" }], "behavior": "allow" }]);
+        c.asks.push(ask("Bash", serde_json::json!({ "command": "npm test" }), rules.clone()));
+        let rows: Vec<String> = c.ask_rows(90).0.iter().map(|l| strip(l)).collect();
+        assert!(rows[0].contains("Claude wants to run a command"), "{rows:?}");
+        assert!(rows.iter().any(|l| l.contains(" test")));
+        assert!(rows.iter().any(|l| l.contains("2. Yes, and don't ask again for Bash(npm test *)")));
+        assert!(matches!(c.ask_key(&key(K::Char('2'))), Some(Answer::Always)));
+        c.pick = Pick::default();
+        assert!(matches!(c.ask_key(&key(K::Enter)), Some(Answer::Yes)));
+        c.ask_key(&key(K::Up));
+        for ch in "use yarn".chars() { c.ask_key(&key(K::Char(ch))); }
+        assert!(matches!(c.ask_key(&key(K::Enter)), Some(Answer::No(w)) if w == "use yarn"));
+        assert!(matches!(c.ask_key(&key(K::Esc)), Some(Answer::No(w)) if w.is_empty()));
+        let mut d = chat();
+        d.asks.push(ask("Bash", serde_json::json!({ "command": "ls" }), serde_json::Value::Null));
+        assert_eq!(approval_options(&d.asks[0]).len(), 2, "no rule offered: just yes and no");
+    }
+
+    #[test]
+    fn sent_messages_show_used_skills() {
+        let _g = crate::style::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = chat();
+        c.menu.load("k".into(), || vec![slash::Cmd { name: "dataviz".into(), desc: String::new(), src: slash::Src::Skill("Claude Code".into()) }]);
+        c.entries.push(Entry::You("Chart last week's sales with /dataviz please".into()));
+        let lines: Vec<String> = c.transcript(80).0.iter().map(|l| strip(l)).collect();
+        if std::env::var("PP_SHOW").is_ok() { for l in &lines { println!("|{l}"); } }
+        assert!(lines[0].contains("/dataviz please"));
+        assert!(lines[1].contains("── skill ─╮") && lines[2].contains("│ used: /dataviz") && lines[3].contains("╰"), "{lines:?}");
+        assert!(c.transcript(80).0[0].contains("\x1b[36;48;5;236m/dataviz"), "the /name stands out");
+        crate::style::set_commands(vec![]);
+    }
+
+    #[test]
+    fn wheel_events() {
+        use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
+        let m = |kind| Event::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        assert_eq!(crate::input::map_for_test(m(MouseEventKind::ScrollUp)).map(|k| k.k), Some(K::WheelUp));
+        assert_eq!(crate::input::map_for_test(m(MouseEventKind::ScrollDown)).map(|k| k.k), Some(K::WheelDown));
     }
 
     #[test]

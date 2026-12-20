@@ -64,11 +64,15 @@ In the default mode, **inside promptpad**, the agent runs in the background and 
 
 What the agent may do is set per send: **read only**, **can edit files** (default) or **full access**. Change it in settings (Ctrl+O), with `a` on the send screen, or with Ctrl+O during a chat. If something gets blocked, raise the access and press Ctrl+S on an empty box to retry.
 
+When Claude needs your approval for a command or an edit, or a skill asks you to choose, the message box turns into a picker: ↑/↓ and Enter, Space to tick several, or type your own answer. Read only refuses without asking; questions always reach you.
+
+Scroll the conversation with the mouse wheel, PgUp/PgDn, or ↑/↓ and Home/End when the message box is empty. In a chat, hold Shift to select text with the mouse.
+
 Claude Code and Codex show tool calls and keep the conversation; other agents with a headless command show their plain output. The other modes, **interactive** (the agent's own interface) and **headless** (one answer, printed), are still there: press `m` on the send screen.
 
 ### Slash commands
 
-Type `/` at the start of an empty prompt for a menu of commands, each marked with who runs it: `✦ promptpad` (`/sessions`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts (`~/.codex/prompts`) show as `/prompts:name`, and promptpad fills them in for you. An agent's command is sent as a command, without your promptlate around it.
+Type `/` at the start of an empty prompt for a menu of commands, each marked with who runs it: `✦ promptpad` (`/sessions`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts (`~/.codex/prompts`) show as `/prompts:name`, and promptpad fills them in for you. An agent's command is sent as a command, without your promptlate around it. A `/skill` or `/command` in your prompt is highlighted, with a card under it saying "used: /name" and whether it's a skill or a command.
 
 ### Promptlates, stacks and sessions
 

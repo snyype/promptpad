@@ -93,9 +93,56 @@ pub fn hints_line(hints: &[(&str, &str)], w: usize) -> String {
 }
 
 /// Highlight {{placeholders}} in yellow.
-pub fn hl(t: &str) -> String {
+// The agent's commands and skills, so a /name in a prompt can stand out.
+static COMMANDS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Tests that change the known commands take this first: they share one list.
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn set_commands(names: Vec<String>) {
+    if let Ok(mut g) = COMMANDS.write() { *g = names.into_iter().map(|n| n.to_lowercase()).collect(); }
+}
+
+/// Cyan on a dark chip. Same width as the text, so cursors and wrapping stay put.
+pub fn chip(s: &str) -> String { format!("\x1b[36;48;5;236m{s}\x1b[39;49m") }
+
+/// Where each known /command or /skill sits in `t`: byte ranges, slash included.
+pub fn command_spans(t: &str) -> Vec<(usize, usize)> {
+    let Ok(known) = COMMANDS.read() else { return vec![] };
+    if known.is_empty() { return vec![]; }
+    let b = t.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let starts = b[i] == b'/' && (i == 0 || b[i - 1].is_ascii_whitespace() || b[i - 1] == b'(');
+        if starts {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b':' | b'_' | b'-')) { j += 1; }
+            // "/usr/bin" is a path, not a command.
+            let ends = j == b.len() || !(b[j] == b'/' || b[j].is_ascii_alphanumeric());
+            let name = t[i + 1..j].trim_end_matches([':', '-']).to_lowercase();
+            if j > i + 1 && ends && known.contains(&name) { out.push((i, i + 1 + name.len())); i = j; continue; }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn mark_commands(t: &str) -> String {
+    let spans = command_spans(t);
+    if spans.is_empty() { return t.to_string(); }
     let mut out = String::new();
-    let mut rest = t;
+    let mut at = 0;
+    for (a, z) in spans { out.push_str(&t[at..a]); out.push_str(&chip(&t[a..z])); at = z; }
+    out.push_str(&t[at..]);
+    out
+}
+
+pub fn hl(t: &str) -> String {
+    let marked = mark_commands(t);
+    let mut out = String::new();
+    let mut rest = marked.as_str();
     while let Some(i) = rest.find("{{") {
         match rest[i + 2..].find("}}") {
             Some(j) if rest[i + 2..i + 2 + j].trim().chars().all(|c| c.is_alphanumeric() || c == '_') && j > 0 => {
@@ -154,6 +201,17 @@ mod tests {
     fn slug_works() {
         assert_eq!(slug("  My Cool Thing! "), "my-cool-thing");
     }
+    #[test]
+    fn commands_stand_out() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_commands(vec!["dataviz".into(), "team:check".into()]);
+        let t = "use /dataviz, then /team:check. Not /usr/bin or a/dataviz or /unknown";
+        let spans: Vec<&str> = command_spans(t).iter().map(|&(a, z)| &t[a..z]).collect();
+        assert_eq!(spans, ["/dataviz", "/team:check"]);
+        assert_eq!(strip(&hl(t)), t, "same text, same width");
+        set_commands(vec![]);
+    }
+
     #[test]
     fn hl_marks_placeholders() {
         assert_eq!(strip(&hl("a {{prompt}} b {{ x")), "a {{prompt}} b {{ x");

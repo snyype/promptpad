@@ -117,11 +117,13 @@ fn style_chunk(line: &[char], r: &VRow) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_editor(ed: &mut Editor, st: &Status, title: &str, right: &str, hints: &[(&str, &str)], placeholder: &str) -> Screen {
+fn render_editor(ed: &mut Editor, st: &Status, title: &str, right: &str, hints: &[(&str, &str)], placeholder: &str, below: Vec<String>) -> Screen {
     let (w, h) = term::size();
     let ww = w.saturating_sub(1);
     let mut rows = vec![header(title, right, ww), rule(ww)];
-    let hh = h.saturating_sub(4).max(1);
+    // Rows under the text (the used-command cards) only while there's room for both.
+    let below = if h > below.len() + 10 { below } else { vec![] };
+    let hh = h.saturating_sub(4 + below.len()).max(1);
     let v = ed.view(ww.saturating_sub(G + 1).max(10), hh);
     for y in 0..hh {
         match v.rows.get(y) {
@@ -135,6 +137,7 @@ fn render_editor(ed: &mut Editor, st: &Status, title: &str, right: &str, hints: 
     if ed.is_empty() && ed.lines.len() == 1 && !placeholder.is_empty() {
         rows[2] = format!("{}{}", gray("   1 │ "), gray(placeholder));
     }
+    rows.extend(below);
     let more = if v.total > hh { format!("{}% · ", ((ed.scroll + hh) * 100) / v.total) } else { String::new() };
     let info = gray(&format!("{more}Ln {}, Col {} · {} words", ed.row + 1, ed.col + 1, ed.word_count()));
     rows.extend(footer(st, ww, hints, &info));
@@ -412,17 +415,24 @@ impl App {
             None => gray(&format!("folder {}", short_path(&cwd(), 36))),
         };
         const HINTS: Hints = &[("^S", "send"), ("/", "commands"), ("^P", "project"), ("^T", "promptlates"), ("^G", "agents"), ("^R", "sessions"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
-        let mut sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S. Type / for commands.");
+        let mut sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S. Type / for commands.", vec![]);
+        // The command list: for the / menu, the highlighting and the cards.
+        let agent = self.agent().cloned();
+        let dir = self.work_dir(self.project.as_deref());
+        let key = format!("{}|{dir}|{}", agent.as_ref().map(|a| a.id.as_str()).unwrap_or(""), agent.as_ref().map(slash::cache_stamp).unwrap_or(0));
+        self.menu.load(key, || {
+            if let Some(a) = &agent { slash::refresh_in_background(a, Path::new(&dir)); }
+            let mut v = slash::ours(slash::MAIN);
+            if let Some(a) = &agent { v.extend(slash::agent_commands(a, Path::new(&dir))); }
+            v
+        });
+        let used = slash::cards(&slash::used_in(&self.ed.text(), self.menu.cmds()), term::size().0.saturating_sub(G + 2));
+        if !used.is_empty() {
+            // Draw again with room for the cards under the text.
+            let st = self.st();
+            sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "", used.into_iter().map(|l| format!("{}{l}", " ".repeat(G))).collect());
+        }
         if slash::typed(&self.ed).is_some() {
-            let agent = self.agent().cloned();
-            let dir = self.work_dir(self.project.as_deref());
-            let key = format!("{}|{dir}|{}", agent.as_ref().map(|a| a.id.as_str()).unwrap_or(""), agent.as_ref().map(slash::cache_stamp).unwrap_or(0));
-            self.menu.load(key, || {
-                if let Some(a) = &agent { slash::refresh_in_background(a, Path::new(&dir)); }
-                let mut v = slash::ours(slash::MAIN);
-                if let Some(a) = &agent { v.extend(slash::agent_commands(a, Path::new(&dir))); }
-                v
-            });
             let (w, _) = term::size();
             let menu = self.menu.rows(&self.ed, w.saturating_sub(1));
             // The prompt is one line here, so the menu goes just below it.
@@ -945,7 +955,7 @@ impl App {
             );
             let st = self.st();
             let sc = render_editor(&mut ed, &st, &title, &gray(&t.description), HINTS,
-                "Write the promptlate. Put {{prompt}} where your prompt should go; leave it out and your prompt is added at the end.");
+                "Write the promptlate. Put {{prompt}} where your prompt should go; leave it out and your prompt is added at the end.", vec![]);
             draw(&sc)?;
             for k in self.keys()? {
                 if k.is_ctrl('s') {
@@ -1439,6 +1449,9 @@ MODES (Ctrl+O, or m on the send screen)
   in settings, with a on the send screen, or Ctrl+O during a chat.
   In a chat: Ctrl+↑ picks a tool call, Enter opens it. Subagents and what
   they are doing show on the right in wide windows; F2 hides or shows them.
+  When Claude needs approval or asks you something (a skill offering
+  choices), the message box turns into a picker: ↑/↓ and Enter. Read only
+  refuses on its own; questions always reach you.
 
 PROJECTS
   Agents start inside the selected project's folder. Ctrl+P to switch or
@@ -1467,6 +1480,11 @@ SESSIONS
   Every prompt you send is saved as a Markdown file in a session folder
   (sessions/session-YYYY-MM-DD). Ctrl+R or promptpad sessions lists them:
   open one, load any prompt back, or continue the session.
+
+SLASH COMMANDS
+  Type / at the start of an empty prompt for promptpad's commands and the
+  agent's. A /skill or /command in your prompt is highlighted, and a card
+  under it says which ones the prompt uses.
 
 AGENTS
   Claude Code and Codex show their tool calls inside promptpad and keep the

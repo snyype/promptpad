@@ -1,6 +1,6 @@
 //! Keyboard input: crossterm events mapped to simple keys, with paste detection.
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use std::io;
 use std::time::Duration;
 
@@ -25,6 +25,9 @@ pub enum K {
     F(u8),
     /// Something happened (e.g. a resize) that only needs a redraw.
     Redraw,
+    /// The mouse wheel (only where promptpad asks for mouse events: the chat).
+    WheelUp,
+    WheelDown,
 }
 
 #[derive(Clone, Debug)]
@@ -86,11 +89,19 @@ fn map_key(ke: KeyEvent) -> Option<Key> {
     Some(Key { k, ctrl, alt, shift })
 }
 
+#[cfg(test)]
+pub fn map_for_test(ev: Event) -> Option<Key> { map(ev) }
+
 fn map(ev: Event) -> Option<Key> {
     match ev {
         Event::Key(ke) => map_key(ke),
         Event::Paste(s) => Some(Key::new(K::Paste(s))),
         Event::Resize(..) => Some(Key::new(K::Redraw)),
+        Event::Mouse(m) => match m.kind {
+            MouseEventKind::ScrollUp => Some(Key::new(K::WheelUp)),
+            MouseEventKind::ScrollDown => Some(Key::new(K::WheelDown)),
+            _ => None,
+        },
         _ => None,
     }
 }

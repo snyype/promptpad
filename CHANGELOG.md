@@ -2,6 +2,18 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- **Approvals inside promptpad.** When Claude needs permission for a command or an edit, the message box turns into a picker instead of the request being refused: **Yes**, **Yes, and don't ask again** for commands like it (when Claude suggests a rule), or **No**, with a note telling Claude what to do instead.
+- **Questions from skills.** When a skill or Claude asks you to choose (AskUserQuestion), pick with ↑/↓ and Enter, tick several with Space when allowed, move between questions with ←/→, or type your own answer under "Other". Your answers show in the chat.
+- **Skills and commands stand out in your prompt.** A `/skill` or `/command` you type is highlighted, and a card under the prompt (and under your message in the chat) says "used: /name" with a **skill** or **command** badge.
+- **Scroll the whole conversation.** The mouse wheel scrolls the chat, ↑/↓ scroll when the message box is empty, and Home/End (or Ctrl+Home/End at any time) jump to the top or bottom. Hold Shift to select text with the mouse in a chat.
+
+### Changed
+- With "can edit files" access, commands that need approval now ask you instead of being blocked. Read only still refuses on its own; questions always reach you.
+- The slash menu and `/subagents` show Claude Code's own descriptions, and Claude's command list loads in about half a second without using the model.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

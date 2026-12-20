@@ -8,7 +8,8 @@ use crate::store::Agent;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -83,11 +84,15 @@ pub fn build_args(a: &Agent, prompt: &str, access: Access, session: Option<&str>
     match flavor(a) {
         Flavor::Claude => {
             let mode = match access { Access::ReadOnly => "default", Access::Edits => "acceptEdits", Access::Full => "bypassPermissions" };
-            let mut v = s(&["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", mode]);
+            // Messages go both ways on stdin and stdout, so Claude can ask promptpad for
+            // approval and ask the user its questions instead of refusing.
+            let mut v = s(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                "--permission-prompt-tool", "stdio", "--permission-mode", mode]);
             v.extend(extra_flags(a, &["-p", "--print"]));
             if let Some(id) = session { v.extend(s(&["--resume", id])); }
-            // The prompt goes in on stdin: no command-line length limit, line breaks intact.
-            (v, Some(prompt.to_string()))
+            let hello = serde_json::json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize", "hooks": null } });
+            let message = serde_json::json!({ "type": "user", "message": { "role": "user", "content": prompt }, "parent_tool_use_id": null, "session_id": "default" });
+            (v, Some(format!("{hello}\n{message}\n")))
         }
         Flavor::Codex => {
             let sandbox = match access { Access::ReadOnly => "read-only", Access::Edits => "workspace-write", Access::Full => "danger-full-access" };
@@ -109,6 +114,8 @@ pub enum Ev {
     Session(String),
     /// The commands, skills and subagents the agent says it has.
     Catalog(Catalog),
+    /// Claude is waiting for an answer.
+    Ask(Ask),
     /// A piece of reply text arriving live.
     Delta(String),
     /// A finished block of reply text (replaces the live text, if any).
@@ -143,18 +150,56 @@ pub struct Catalog {
     pub terminal: Vec<String>,
     pub agents: Vec<String>,
     pub skills: Vec<String>,
+    /// Descriptions, from the handshake: commands and subagents.
+    #[serde(default)]
+    pub descs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub agent_descs: std::collections::BTreeMap<String, String>,
+}
+
+impl Catalog {
+    /// Fold in a newer catalog: lists it has replace ours, descriptions add up.
+    pub fn merge(&mut self, n: &Catalog) {
+        if !n.commands.is_empty() { self.commands = n.commands.clone(); }
+        if !n.terminal.is_empty() { self.terminal = n.terminal.clone(); }
+        if !n.agents.is_empty() { self.agents = n.agents.clone(); }
+        if !n.skills.is_empty() { self.skills = n.skills.clone(); }
+        self.descs.extend(n.descs.clone());
+        self.agent_descs.extend(n.agent_descs.clone());
+    }
+}
+
+/// The handshake reply: every command and subagent, with descriptions.
+fn catalog_of_handshake(r: &Value) -> Catalog {
+    let mut c = Catalog::default();
+    for x in r["commands"].as_array().into_iter().flatten() {
+        let name = str_of(x, "name");
+        if name.is_empty() { continue; }
+        c.commands.push(name.into());
+        let d = if str_of(x, "menuDescription").is_empty() { str_of(x, "description") } else { str_of(x, "menuDescription") };
+        c.descs.insert(name.into(), first_line(d, 200));
+        // Plugin and synced entries are skills; built-ins are commands.
+        if !x["builtin"].as_bool().unwrap_or(false) && (name.contains(':') || str_of(x, "source") == "synced") { c.skills.push(name.into()); }
+    }
+    for x in r["agents"].as_array().into_iter().flatten() {
+        let name = str_of(x, "name");
+        if name.is_empty() { continue; }
+        c.agents.push(name.into());
+        c.agent_descs.insert(name.into(), first_line(str_of(x, "description"), 200));
+    }
+    c
 }
 
 fn catalog_of(init: &Value) -> Catalog {
     let list = |k: &str| init[k].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-    Catalog { commands: list("slash_commands"), terminal: list("terminal_slash_commands"), agents: list("agents"), skills: list("skills") }
+    Catalog { commands: list("slash_commands"), terminal: list("terminal_slash_commands"), agents: list("agents"), skills: list("skills"), ..Default::default() }
 }
 
-/// Ask Claude Code for its catalog without using the model: /cost is answered
-/// locally, and the session isn't saved.
+/// Ask Claude Code for its catalog: the handshake answers it at once, with no
+/// message and no model call, and the session isn't saved.
 pub fn fetch_catalog(a: &Agent, cwd: &Path) -> Option<Catalog> {
     if flavor(a) != Flavor::Claude { return None; }
-    let args = ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"].iter().map(|s| s.to_string()).collect();
+    let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--permission-prompt-tool", "stdio"].iter().map(|s| s.to_string()).collect();
     let (prog, args) = agents::resolve(&a.command, args).ok()?;
     let mut c = Command::new(prog);
     c.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -162,26 +207,55 @@ pub fn fetch_catalog(a: &Agent, cwd: &Path) -> Option<Catalog> {
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); } // no console window
     let mut child = c.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(b"/cost"); }
+    // Kept open until the reply arrives: closing stdin early ends the run.
+    let mut stdin = child.stdin.take()?;
+    let _ = stdin.write_all(b"{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}\n");
     let out = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if line.contains("\"subtype\":\"init\"") {
-                if let Ok(j) = serde_json::from_str::<Value>(&line) { let _ = tx.send(catalog_of(&j)); }
+            if line.contains("\"control_response\"") {
+                if let Ok(j) = serde_json::from_str::<Value>(&line) { let _ = tx.send(catalog_of_handshake(&j["response"]["response"])); }
                 return;
             }
         }
     });
     let got = rx.recv_timeout(Duration::from_secs(30)).ok();
+    drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
     got.filter(|c| !c.commands.is_empty())
 }
 
+/// Claude asking promptpad: approval for a tool call, or the user's answer to
+/// its questions (AskUserQuestion).
+#[derive(Debug, PartialEq, Clone)]
+pub struct Ask {
+    pub request_id: String,
+    pub tool: String,
+    pub input: Value,
+    /// Claude's own words for what the call does.
+    pub desc: String,
+    /// Rules that would stop it asking again (for "don't ask again").
+    pub suggestions: Value,
+    pub tool_use_id: String,
+}
+
+impl Ask {
+    pub fn is_question(&self) -> bool { self.tool == "AskUserQuestion" }
+    /// "Bash(npm test *)" for each rule a "don't ask again" would add.
+    pub fn rules(&self) -> Vec<String> {
+        self.suggestions.as_array().into_iter().flatten()
+            .filter(|s| str_of(s, "type") == "addRules" && str_of(s, "behavior") == "allow")
+            .flat_map(|s| s["rules"].as_array().cloned().unwrap_or_default())
+            .map(|r| { let c = str_of(&r, "ruleContent"); if c.is_empty() { str_of(&r, "toolName").to_string() } else { format!("{}({c})", str_of(&r, "toolName")) } })
+            .collect()
+    }
+}
+
 /// What a tool does, for its icon.
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub enum Kind { Read, Edit, Shell, Search, Web, Agent, Skill, Todo, Other }
+pub enum Kind { Read, Edit, Shell, Search, Web, Agent, Skill, Todo, Ask, Other }
 
 impl Kind {
     pub fn of(name: &str) -> Kind {
@@ -194,6 +268,7 @@ impl Kind {
             "Task" | "Agent" => Kind::Agent,
             "Skill" => Kind::Skill,
             "TodoWrite" => Kind::Todo,
+            "AskUserQuestion" => Kind::Ask,
             _ => Kind::Other,
         }
     }
@@ -201,7 +276,7 @@ impl Kind {
     pub fn icon(self) -> &'static str {
         match self {
             Kind::Read => "≡", Kind::Edit => "✎", Kind::Shell => "❯", Kind::Search => "⌕",
-            Kind::Web => "◍", Kind::Agent => "◆", Kind::Skill => "★", Kind::Todo => "☰", Kind::Other => "◇",
+            Kind::Web => "◍", Kind::Agent => "◆", Kind::Skill => "★", Kind::Todo => "☰", Kind::Ask => "?", Kind::Other => "◇",
         }
     }
 }
@@ -245,6 +320,10 @@ pub fn tool_input(name: &str, input: &Value) -> String {
         "WebFetch" => format!("{}\n{}", s("url"), s("prompt")),
         "WebSearch" => s("query"),
         "Task" | "Agent" => format!("{}\n{}", s("description"), s("prompt")),
+        "AskUserQuestion" => input["questions"].as_array().map(|a| a.iter().map(|q| {
+            let opts = q["options"].as_array().map(|o| o.iter().map(|x| format!("  - {}", str_of(x, "label"))).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+            format!("{}\n{opts}", str_of(q, "question"))
+        }).collect::<Vec<_>>().join("\n")).unwrap_or_default(),
         "TodoWrite" => input["todos"].as_array().map(|a| a.iter().map(|t| {
             let mark = match str_of(t, "status") { "completed" => "[x]", "in_progress" => "[~]", _ => "[ ]" };
             format!("{mark} {}", str_of(t, "content"))
@@ -280,6 +359,10 @@ pub fn tool_label(name: &str, input: &Value) -> String {
             t => format!("Subagent {t}: {}", f("description")),
         },
         "TodoWrite" => "Update the task list".into(),
+        "AskUserQuestion" => {
+            let qs = input["questions"].as_array().map(|a| a.iter().map(|q| { let h = str_of(q, "header"); if h.is_empty() { first_line(str_of(q, "question"), 40) } else { h.to_string() } }).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            format!("Asked you: {qs}")
+        }
         "Skill" => format!("Skill {}", f("skill")),
         _ => {
             let arg = input.as_object().and_then(|o| o.values().find_map(Value::as_str)).map(|s| first_line(s, 60)).unwrap_or_default();
@@ -337,6 +420,21 @@ pub fn parse_claude(line: &str) -> Vec<Ev> {
             let (id, note) = (str_of(&j, "tool_use_id"), str_of(&j, "description"));
             if !id.is_empty() && !note.is_empty() { out.push(Ev::Progress { id: id.into(), note: first_line(note, 80) }); }
         }
+        "control_request" if str_of(&j["request"], "subtype") == "can_use_tool" => {
+            let r = &j["request"];
+            out.push(Ev::Ask(Ask {
+                request_id: str_of(&j, "request_id").into(),
+                tool: str_of(r, "tool_name").into(),
+                input: r["input"].clone(),
+                desc: str_of(r, "description").into(),
+                suggestions: r["permission_suggestions"].clone(),
+                tool_use_id: str_of(r, "tool_use_id").into(),
+            }));
+        }
+        "control_response" if str_of(&j["response"], "request_id") == "init" => {
+            let cat = catalog_of_handshake(&j["response"]["response"]);
+            if !cat.commands.is_empty() { out.push(Ev::Catalog(cat)); }
+        }
         "stream_event" if parent.is_some() => {}
         "stream_event" => {
             let e = &j["event"];
@@ -365,7 +463,7 @@ pub fn parse_claude(line: &str) -> Vec<Ev> {
                 let id = str_of(c, "tool_use_id").to_string();
                 let text = result_text(&c["content"]);
                 let err = c.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                if err && text.contains("requested permissions") {
+                if err && (text.contains("requested permissions") || text.starts_with("Blocked by promptpad")) {
                     out.push(Ev::Denied { id, note: first_line(&text, 120) });
                 } else if err {
                     out.push(Ev::ToolDone { id, ok: false, note: first_line(&text, 120), output: clip(&text, 40) });
@@ -458,7 +556,20 @@ pub fn parse_codex(line: &str) -> Vec<Ev> {
 pub struct Run {
     child: Child,
     pub rx: Receiver<Ev>,
+    /// Claude's stdin, open while it may still ask something.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
 }
+
+/// The answer to an approval or a question, as Claude expects it.
+fn control_response(stdin: &Arc<Mutex<Option<ChildStdin>>>, request_id: &str, response: Value) {
+    let msg = serde_json::json!({ "type": "control_response", "response": { "subtype": "success", "request_id": request_id, "response": response } });
+    if let Ok(mut g) = stdin.lock() {
+        if let Some(s) = g.as_mut() { let _ = s.write_all(format!("{msg}\n").as_bytes()); let _ = s.flush(); }
+    }
+}
+
+/// What Claude sees when promptpad refuses on the user's behalf.
+pub const READ_ONLY_REFUSAL: &str = "Blocked by promptpad: this chat is read only. Don't retry; say what you would have done.";
 
 impl Run {
     pub fn start(a: &Agent, prompt: &str, access: Access, session: Option<&str>, cwd: &Path) -> io::Result<Run> {
@@ -476,11 +587,16 @@ impl Run {
         agents::apply_env(a, &mut c)?;
         let mut child = c.spawn()?;
         let (tx, rx) = mpsc::channel();
-        if let (Some(text), Some(mut stdin)) = (stdin_text, child.stdin.take()) {
-            thread::spawn(move || { let _ = stdin.write_all(text.as_bytes()); });
+        let stdin: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
+        if let (Some(text), Some(mut s)) = (stdin_text, child.stdin.take()) {
+            let _ = s.write_all(text.as_bytes());
+            let _ = s.flush();
+            // Claude keeps stdin open to answer it; other agents read the prompt and go.
+            if fl == Flavor::Claude { *stdin.lock().unwrap() = Some(s); }
         }
         if let Some(out) = child.stdout.take() {
             let tx: Sender<Ev> = tx.clone();
+            let input = stdin.clone();
             thread::spawn(move || {
                 for line in BufReader::new(out).lines() {
                     let Ok(line) = line else { break };
@@ -489,7 +605,19 @@ impl Run {
                         Flavor::Codex => parse_codex(&line),
                         Flavor::Plain => vec![Ev::Line(line)],
                     };
-                    for e in evs { if tx.send(e).is_err() { return; } }
+                    for e in evs {
+                        let e = match e {
+                            // Read only: refuse at once, without asking. Questions still go to the user.
+                            Ev::Ask(a) if access == Access::ReadOnly && !a.is_question() => {
+                                control_response(&input, &a.request_id, serde_json::json!({ "behavior": "deny", "message": READ_ONLY_REFUSAL }));
+                                Ev::Denied { id: a.tool_use_id, note: "read only".into() }
+                            }
+                            // The turn is over: closing stdin lets Claude exit.
+                            e @ Ev::Done { .. } => { if let Ok(mut g) = input.lock() { *g = None; } e }
+                            e => e,
+                        };
+                        if tx.send(e).is_err() { return; }
+                    }
                 }
                 let _ = tx.send(Ev::Eof);
             });
@@ -502,7 +630,20 @@ impl Run {
                 }
             });
         }
-        Ok(Run { child, rx })
+        Ok(Run { child, rx, stdin })
+    }
+
+    /// Let a tool call go ahead. `always` also adds the rules Claude suggested,
+    /// so it stops asking about calls like this one.
+    pub fn allow(&self, a: &Ask, input: Value, always: bool) {
+        let mut r = serde_json::json!({ "behavior": "allow", "updatedInput": input });
+        if always { r["updatedPermissions"] = a.suggestions.clone(); }
+        control_response(&self.stdin, &a.request_id, r);
+    }
+
+    /// Refuse, with words for Claude.
+    pub fn deny(&self, a: &Ask, message: &str) {
+        control_response(&self.stdin, &a.request_id, serde_json::json!({ "behavior": "deny", "message": message }));
     }
 
     /// The exit code once the process has ended.
@@ -606,7 +747,11 @@ mod tests {
     fn args_per_agent() {
         let c = create("claude", "c", NewAgent { headless: Some(vec!["-p".into(), "--model".into(), "opus".into(), "{prompt}".into()]), ..Default::default() });
         let (a, stdin) = build_args(&c, "hi\nthere", Access::Edits, Some("s1"));
-        assert_eq!(stdin.as_deref(), Some("hi\nthere"));
+        let stdin = stdin.unwrap();
+        let lines: Vec<Value> = stdin.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines[0]["request"]["subtype"], "initialize");
+        assert_eq!(lines[1]["message"]["content"], "hi\nthere", "the prompt, line breaks intact");
+        assert!(a.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]) && a.windows(2).any(|w| w == ["--input-format", "stream-json"]));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]), "user flags carry over: {a:?}");
         assert!(a.windows(2).any(|w| w == ["--resume", "s1"]));
@@ -631,6 +776,23 @@ mod tests {
         assert!(parse_claude(fg).is_empty());
     }
 
+    // Shapes captured from Claude Code 2.1.353 with --permission-prompt-tool stdio.
+    #[test]
+    fn requests_and_handshake() {
+        let ask = r#"{"type":"control_request","request_id":"r-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi > out.txt"},"description":"Write hi to out.txt","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"echo hi *"}],"behavior":"allow","destination":"localSettings"},{"type":"addDirectories","directories":["C:\\w"],"destination":"session"}],"tool_use_id":"toolu_9"}}"#;
+        let [Ev::Ask(a)] = &parse_claude(ask)[..] else { panic!() };
+        assert_eq!((a.request_id.as_str(), a.tool.as_str(), a.tool_use_id.as_str(), a.is_question()), ("r-1", "Bash", "toolu_9", false));
+        assert_eq!(a.rules(), ["Bash(echo hi *)"]);
+        let hs = r#"{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{"commands":[{"name":"compact","description":"Free up context","builtin":true},{"name":"unslop:unslop","description":"Writing guardrail"},{"name":"pdf","description":"PDFs","source":"synced"}],"agents":[{"name":"Explore","description":"Fast search"}]}}}"#;
+        let [Ev::Catalog(c)] = &parse_claude(hs)[..] else { panic!() };
+        assert_eq!(c.commands, ["compact", "unslop:unslop", "pdf"]);
+        assert_eq!(c.skills, ["unslop:unslop", "pdf"]);
+        assert_eq!(c.descs["compact"], "Free up context");
+        assert_eq!(c.agent_descs["Explore"], "Fast search");
+        let refused = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_9","is_error":true,"content":"Blocked by promptpad: this chat is read only."}]}}"#;
+        assert!(matches!(&parse_claude(refused)[..], [Ev::Denied { .. }]));
+    }
+
     #[test]
     fn catalog_from_init() {
         let init = r#"{"type":"system","subtype":"init","session_id":"s1","slash_commands":["ping","compact","doctor","dataviz"],"terminal_slash_commands":["doctor"],"agents":["Explore","Plan"],"skills":["dataviz"]}"#;
@@ -638,6 +800,40 @@ mod tests {
         assert_eq!(evs[0], Ev::Session("s1".into()));
         let Ev::Catalog(c) = &evs[1] else { panic!("{evs:?}") };
         assert_eq!((c.commands.len(), c.terminal.len(), c.agents.len(), c.skills.len()), (4, 1, 2, 1));
+    }
+
+    #[test]
+    #[ignore]
+    fn real_claude_asks() {
+        let dir = std::env::temp_dir().join("pp-real-asks");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = create("claude", "claude", NewAgent::default());
+        let prompt = "First use the AskUserQuestion tool to ask me which fruit I want: Apple or Mango. Then run this exact shell command: echo picked > choice.txt . Then tell me the fruit in one word.";
+        let run = Run::start(&a, prompt, Access::Edits, None, &dir).expect("claude starts");
+        let (mut asked, mut approved, mut text) = (false, false, String::new());
+        let t = std::time::Instant::now();
+        loop {
+            match run.rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Ev::Ask(q)) if q.is_question() => {
+                    asked = true;
+                    let mut input = q.input.clone();
+                    let question = q.input["questions"][0]["question"].as_str().unwrap().to_string();
+                    input["answers"] = serde_json::json!({ question: "Mango" });
+                    run.allow(&q, input, false);
+                }
+                Ok(Ev::Ask(q)) => { approved = true; println!("approval asked for {} {}", q.tool, q.input); run.allow(&q, q.input.clone(), false); }
+                Ok(Ev::Text(s)) => text.push_str(&s),
+                Ok(Ev::Eof) => break,
+                Ok(_) => {}
+                Err(_) if t.elapsed() > Duration::from_secs(240) => panic!("timed out"),
+                Err(_) => {}
+            }
+        }
+        println!("asked {asked} approved {approved} reply {text:?}");
+        assert!(asked, "the question reached promptpad");
+        assert!(text.to_lowercase().contains("mango"), "Claude got the answer: {text}");
+        assert!(dir.join("choice.txt").exists(), "the approved command ran");
     }
 
     #[test]
