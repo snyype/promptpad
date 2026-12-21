@@ -2,6 +2,14 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.4.2] - 2026-12-21
+
+### Added
+- Shell commands Claude runs in the background now show in the chat header as "1 shell running" until they finish. Once Claude's reply is done, the status says what it's still waiting on, such as "waiting on 1 shell".
+
+### Fixed
+- "Tool permission request failed: AbortError: Stream closed" no longer appears when a background subagent or shell asks for approval after Claude's reply has finished.
+
 ## [1.4.1] - 2026-12-21
 
 ### Fixed

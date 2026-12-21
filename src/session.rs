@@ -470,6 +470,8 @@ pub fn parse_claude(line: &str) -> Vec<Ev> {
                 } else if err {
                     out.push(Ev::ToolDone { id, ok: false, note: first_line(&text, 120), output: clip(&text, 40) });
                 } else {
+                    // A background shell returns at once and reports later in a task notification.
+                    if text.starts_with("Command running in background") { out.push(Ev::Background { id: id.clone() }); }
                     let n = text.lines().count();
                     out.push(Ev::ToolDone { id, ok: true, note: if n > 1 { format!("{n} lines") } else { first_line(&text, 80) }, output: clip(&text, 40) });
                 }
@@ -680,6 +682,7 @@ impl Run {
             let tx: Sender<Ev> = tx.clone();
             let input = stdin.clone();
             thread::spawn(move || {
+                let mut gate = Gate::default();
                 for line in BufReader::new(out).lines() {
                     let Ok(line) = line else { break };
                     let evs = match fl {
@@ -699,10 +702,10 @@ impl Run {
                                 control_response(&input, &a.request_id, serde_json::json!({ "behavior": "deny", "message": READ_ONLY_REFUSAL }));
                                 Ev::Denied { id: a.tool_use_id, note: "read only".into() }
                             }
-                            // The turn is over: closing stdin lets Claude exit.
-                            e @ Ev::Done { .. } => { if let Ok(mut g) = input.lock() { *g = None; } e }
                             e => e,
                         };
+                        // The turn is over and no background subagent still needs answers: closing stdin lets Claude exit.
+                        if gate.close_after(&e) { if let Ok(mut g) = input.lock() { *g = None; } }
                         if tx.send(e).is_err() { return; }
                     }
                 }
@@ -786,6 +789,25 @@ pub const SAVED_SAMPLE: &str = r#"{"type":"session-owner","accountUuid":"x","via
 {"parentUuid":"t2","isSidechain":false,"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>a03</task-id>\n<tool-use-id>toolu_2</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Read the docs\" finished</summary>\n<result>The docs are fine.</result>\n</task-notification>"},"uuid":"n1","sessionId":"5e1f"}
 {"parentUuid":"n1","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"uuid":"i1","sessionId":"5e1f"}
 "#;
+
+/// Decides when Claude's stdin can close. A background subagent can still ask
+/// for approval after the main turn ends; with stdin closed that request fails
+/// with "Tool permission request failed: AbortError: Stream closed". Claude
+/// sends another result once its background tasks finish, so stdin closes at
+/// the first result with nothing left running.
+#[derive(Default)]
+struct Gate { running: std::collections::HashSet<String> }
+
+impl Gate {
+    fn close_after(&mut self, e: &Ev) -> bool {
+        match e {
+            Ev::Background { id } => { self.running.insert(id.clone()); false }
+            Ev::TaskDone { id, .. } => { self.running.remove(id); false }
+            Ev::Done { .. } => self.running.is_empty(),
+            _ => false,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -908,6 +930,20 @@ mod tests {
     }
 
     /// Runs the real `claude` CLI (costs a little usage). Run with:
+    #[test]
+    fn stdin_stays_open_for_background_subagents() {
+        let mut g = Gate::default();
+        let done = Ev::Done { ok: true, note: None, cost: None };
+        assert!(g.close_after(&done), "no background work: close at the result");
+        let mut g = Gate::default();
+        assert!(!g.close_after(&Ev::Background { id: "A".into() }));
+        assert!(!g.close_after(&done), "a subagent may still ask for approval");
+        assert!(!g.close_after(&Ev::TaskDone { id: "A".into(), ok: true, note: String::new(), output: String::new() }));
+        assert!(g.close_after(&done), "the result after the task finishes closes it");
+        let shell = parse_claude(r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"sh","type":"tool_result","content":"Command running in background with ID: b1."}]}}"#);
+        assert_eq!(shell[0], Ev::Background { id: "sh".into() }, "a background shell keeps stdin open too");
+    }
+
     #[test]
     fn background_task_events() {
         let started = r#"{"type":"system","subtype":"task_started","task_id":"a4","tool_use_id":"toolu_A","description":"Read note.txt","subagent_type":"general-purpose","is_backgrounded":true}"#;

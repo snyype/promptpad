@@ -267,10 +267,12 @@ impl Chat {
             Ev::ToolDone { id, ok, note, output } => match self.tool_mut(&id) {
                 Some(t) if matches!(t.state, ToolState::Denied) => { if t.output.is_empty() { t.output = output; } }
                 Some(t) => {
-                    // A background subagent's call returns at once; it isn't done yet.
-                    if ok && t.kind == Kind::Agent && (t.background || output.starts_with("Async agent launched")) {
+                    // A background subagent or shell returns at once; it isn't done yet.
+                    let launched = output.starts_with("Async agent launched") || output.starts_with("Command running in background");
+                    if ok && matches!(t.kind, Kind::Agent | Kind::Shell) && (t.background || launched) {
                         t.background = true;
                         if t.now.is_empty() { t.now = "working in the background".into(); }
+                        if t.output.is_empty() { t.output = output; }
                         return;
                     }
                     t.finish(if ok { ToolState::Ok(note) } else { ToolState::Failed(note) });
@@ -476,7 +478,11 @@ impl Chat {
             v.extend(slash::agent_commands(&agent, Path::new(&dir)));
             v
         });
-        let state = if self.running() {
+        let shells = self.entries.iter().filter(|e| matches!(e, Entry::Tool(t) if t.kind == Kind::Shell && t.background && matches!(t.state, ToolState::Running))).count();
+        let bg_subs = self.subagents().iter().filter(|t| t.background && matches!(t.state, ToolState::Running)).count();
+        let state = if self.running() && self.got_done && shells + bg_subs > 0 {
+            yellow(&format!("● waiting on {}", waiting_on(shells, bg_subs)))
+        } else if self.running() {
             yellow(&format!("● working {}", took(self.turn_start.elapsed())))
         } else if self.blocked {
             yellow("● blocked")
@@ -492,7 +498,8 @@ impl Chat {
         let tw = if side { ww - pw - 3 } else { ww };
         let running = self.subagents().iter().filter(|t| matches!(t.state, ToolState::Running)).count();
         let subs_note = if !side && running > 0 { magenta(&format!("◆ {running} subagent{} running   ", if running == 1 { "" } else { "s" })) } else { String::new() };
-        let mut rows = vec![header(&title, &format!("{subs_note}{acc}   {state}"), ww), rule(ww)];
+        let shells_note = if shells > 0 { cyan(&format!("❯ {shells} shell{} running   ", if shells == 1 { "" } else { "s" })) } else { String::new() };
+        let mut rows = vec![header(&title, &format!("{shells_note}{subs_note}{acc}   {state}"), ww), rule(ww)];
 
         // While Claude waits for an answer, its request takes the message box's place.
         let (ask_lines, ask_cur) = self.ask_rows(ww);
@@ -875,6 +882,7 @@ fn tool_lines(t: &Tool, on: bool, w: usize, spin: char) -> Vec<String> {
     if t.input.trim().is_empty() { push(gray("(no input)")); }
     let failed = matches!(t.state, ToolState::Failed(_) | ToolState::Denied);
     match &t.state {
+        ToolState::Running if t.background && t.kind == Kind::Shell => push(gray(&format!("{spin} running in the background; promptpad shows the end when it finishes"))),
         ToolState::Running if t.background => push(gray(&format!("{spin} working in the background; its tool calls show below"))),
         ToolState::Running => push(gray(&format!("{spin} waiting for the result…"))),
         ToolState::Stopped if t.output.trim().is_empty() => push(gray("── stopped before it finished")),
@@ -1181,6 +1189,22 @@ mod tests {
         assert_eq!(state_of(&c, "agent"), "ok: done");
     }
 
+    #[test]
+    fn background_shell_shows_until_it_ends() {
+        let mut c = chat();
+        c.apply(Ev::Tool { id: "sh".into(), label: "npm run dev".into(), kind: Kind::Shell, input: String::new(), parent: None });
+        for e in session::parse_claude(r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"sh","type":"tool_result","content":"Command running in background with ID: b1. Output is being written to: x.output"}]}}"#) { c.apply(e); }
+        assert_eq!(state_of(&c, "sh"), "running: working in the background", "its call returned, but the shell still runs");
+        let header = strip(&c.render().rows[0]);
+        assert!(header.contains("1 shell running"), "{header}");
+        c.apply(Ev::TaskDone { id: "sh".into(), ok: false, note: "failed".into(), output: "exit 1".into() });
+        assert_eq!(state_of(&c, "sh"), "failed: failed");
+        assert!(!strip(&c.render().rows[0]).contains("shell running"));
+        assert_eq!(waiting_on(1, 0), "1 shell");
+        assert_eq!(waiting_on(0, 2), "2 subagents");
+        assert_eq!(waiting_on(2, 1), "2 shells and 1 subagent");
+    }
+
     /// PP_REPLAY=stream.jsonl cargo test replay -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1396,5 +1420,15 @@ mod tests {
         assert_eq!(strip_dir("$ cargo test", dir), "$ cargo test");
         let other = if cfg!(windows) { r"Read C:\Work\Apple\x" } else { "Read /work/apple/x" };
         assert_eq!(strip_dir(other, dir), other, "only whole folder names");
+    }
+}
+
+/// "1 shell", "2 subagents", "1 shell and 1 subagent".
+fn waiting_on(shells: usize, subs: usize) -> String {
+    let n = |k: usize, w: &str| format!("{k} {w}{}", if k == 1 { "" } else { "s" });
+    match (shells, subs) {
+        (0, s) => n(s, "subagent"),
+        (s, 0) => n(s, "shell"),
+        (a, b) => format!("{} and {}", n(a, "shell"), n(b, "subagent")),
     }
 }

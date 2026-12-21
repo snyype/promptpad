@@ -1,6 +1,6 @@
 [package]
 name = "promptpad"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "A terminal prompt editor for Claude Code, Codex and other CLI agents. Enter never sends."
 license = "MIT"
