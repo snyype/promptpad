@@ -26,6 +26,23 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const G: usize = 7; // gutter: "  12 │ "
+/// Columns between the threads and tasks counts in the editor header (about 40px).
+const THREADS_GAP: usize = 5;
+
+/// What a click on the editor header opens.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit { Agent, Promptlate, Place, Threads }
+
+/// The editor rows on screen from the last draw: (screen row, line, first char, end char).
+static EDITOR_MAP: std::sync::Mutex<Vec<(usize, usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The (line, column) of the text under a screen cell, if the text area is there.
+fn text_pos(x: usize, y: usize) -> Option<(usize, usize)> {
+    let map = EDITOR_MAP.lock().ok()?;
+    let &(_, line, s, e) = map.iter().find(|r| r.0 == y).or_else(|| map.last().filter(|r| y > r.0))?;
+    let col = if map.last().is_some_and(|r| y > r.0) { e } else { (s + x.saturating_sub(G)).min(e) };
+    Some((line, col))
+}
 const STARTER: &str = "Think it through before you start, and use any skills or tools that fit.\n\n- \n\n## Task\n\n{{prompt}}";
 const TICK: Duration = Duration::from_millis(500);
 
@@ -67,7 +84,10 @@ fn expand_home(p: &str) -> String {
     p.to_string()
 }
 fn first_line(t: &str) -> String { t.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string() }
-fn rule(w: usize) -> String { gray(&"─".repeat(w)) }
+/// "full access" as "Full access".
+fn cap(s: &str) -> String { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }
+
+fn rule(w: usize) -> String { edge(&"─".repeat(w)) }
 
 /// The tab row of the Projects screen: Projects | Stacks | Skills.
 fn project_tabs(active: usize) -> String {
@@ -91,8 +111,13 @@ fn footer(st: &Status, w: usize, hints: &[(&str, &str)], right: &str) -> [String
         Some((t, false)) => green(&format!(" {t} ")),
         None => String::new(),
     };
-    let r = if right.is_empty() { String::new() } else { format!(" {right} {}", gray("──")) };
-    [join_lr(&format!("{}{s}", gray("──")), &r, w, '─'), hints_line(hints, w)]
+    let r = if right.is_empty() { String::new() } else { format!(" {right} {}", edge("──")) };
+    // While the borders show an access mode, the mode is named on the left, with its key.
+    let mode = match session::Access::of_edge(edge_code()) {
+        Some(a) if s.is_empty() => format!(" {} {} ", edge(&format!("⏵ {}", a.label())), gray("(⇧Tab)")),
+        _ => String::new(),
+    };
+    [join_lr(&format!("{}{mode}{s}", edge("──")), &r, w, '─'), hints_line(hints, w)]
 }
 
 fn draw(sc: &Screen) -> io::Result<()> {
@@ -132,17 +157,18 @@ fn render_editor(ed: &mut Editor, st: &Status, title: &str, right: &str, hints: 
     let below = if h > below.len() + 10 { below } else { vec![] };
     let hh = h.saturating_sub(4 + below.len()).max(1);
     let v = ed.view(ww.saturating_sub(G + 1).max(10), hh);
+    if let Ok(mut m) = EDITOR_MAP.lock() { *m = v.rows.iter().enumerate().map(|(y, r)| (2 + y, r.i, r.s, r.e)).collect(); }
     for y in 0..hh {
         match v.rows.get(y) {
             Some(r) => {
                 let num = if r.s == 0 { format!("{:>4}", r.i + 1) } else { "    ".into() };
-                rows.push(format!("{}{}", gray(&format!("{num} │ ")), style_chunk(&ed.lines[r.i], r)));
+                rows.push(format!("{}{}{}", gray(&format!("{num} ")), edge("│ "), style_chunk(&ed.lines[r.i], r)));
             }
             None => rows.push(String::new()),
         }
     }
     if ed.is_empty() && ed.lines.len() == 1 && !placeholder.is_empty() {
-        rows[2] = format!("{}{}", gray("   1 │ "), gray(placeholder));
+        rows[2] = format!("{}{}{}", gray("   1 "), edge("│ "), gray(placeholder));
     }
     rows.extend(below);
     let more = if v.total > hh { format!("{}% · ", ((ed.scroll + hh) * 100) / v.total) } else { String::new() };
@@ -242,6 +268,11 @@ pub struct App {
     projects: Vec<Project>,
     project: Option<String>,
     stacks: Vec<Stack>,
+    /// Clickable parts of the editor header, from the last draw: (first column, end, what).
+    head_hits: Vec<(usize, usize, Hit)>,
+    /// Text being selected with the mouse, as (column, row) screen cells: start and now.
+    sel: Option<((usize, usize), (usize, usize))>,
+    selecting: bool,
     /// The active stack, by id. While one is active the agent works on its apps, not on a project.
     stack: Option<String>,
     /// This run's session folder name, created when the first prompt is sent.
@@ -258,11 +289,12 @@ impl App {
     pub fn new(o: Opts) -> Self {
         store::ensure();
         let mut cfg = store::load_config();
-        let db = store::load_agents().unwrap_or_else(|| {
+        let mut db = store::load_agents().unwrap_or_else(|| {
             let d = agents::default_db();
             store::save_agents(&d);
             d
         });
+        if agents::add_found(&mut db) { store::save_agents(&db); }
         if !db.agents.iter().any(|a| Some(&a.id) == cfg.default_agent.as_ref()) {
             cfg.default_agent = db.agents.first().map(|a| a.id.clone());
         }
@@ -283,7 +315,7 @@ impl App {
         let projects = store::load_projects();
         let text = o.text.clone().unwrap_or_else(store::load_draft);
         let stacks = store::load_stacks();
-        let mut app = App { cfg, db, templates, projects, project: None, stacks, stack: None, session: None, open_sessions_first: o.sessions, open_resume_first: o.resume, menu: slash::Menu::default(), ed: Editor::new(&text), status: None, last_save: Instant::now() };
+        let mut app = App { cfg, db, templates, projects, project: None, stacks, head_hits: vec![], sel: None, selecting: false, stack: None, session: None, open_sessions_first: o.sessions, open_resume_first: o.resume, menu: slash::Menu::default(), ed: Editor::new(&text), status: None, last_save: Instant::now() };
         app.project = app.start_project(o.project.as_deref());
         // Every start begins without a stack; pick one in Ctrl+P, Stacks.
         app.set_stack(None);
@@ -311,7 +343,10 @@ impl App {
 
     fn main_loop(&mut self) -> io::Result<()> {
         loop {
-            let sc = self.render_main();
+            // The mouse clicks the header and selects text; on again after a chat turns it off.
+            term::mouse(true);
+            let mut sc = self.render_main();
+            if let Some((a, b)) = self.sel { chat::highlight(&mut sc.rows, a, b); }
             draw(&sc)?;
             for k in self.keys()? {
                 if self.main_key(k)? { return Ok(()); }
@@ -404,6 +439,8 @@ impl App {
 
     // ---- main editor ------------------------------------------------------------
     fn render_main(&mut self) -> Screen {
+        // The borders show the access mode: red full access, magenta can edit files, cyan asks first.
+        let _edge = EdgeGuard::new(Access::parse(&self.cfg.access).edge());
         let st = self.st();
         let title = format!(
             "{}{}{}{}",
@@ -424,14 +461,33 @@ impl App {
             }
             (None, None) => gray(&format!("folder {}", short_path(&cwd(), 36))),
         };
-        // This project's tasks: worked through in the chat (F4 there).
+        // The threads of where you are, then this project's tasks (worked through in the chat, F4 there).
+        let of = match (self.stack_by(self.stack.as_deref()), self.project_by(self.project.as_deref())) {
+            (Some(s), _) => Threads::Stack(s.id.clone(), String::new()),
+            (None, Some(p)) => Threads::Project(p.id.clone(), String::new()),
+            (None, None) => Threads::Folder(cwd()),
+        };
+        let tn = store::load_chats().iter().filter(|c| of.holds(c)).count();
+        let threads = cyan(&format!("{tn} thread{}", if tn == 1 { "" } else { "s" }));
         let key = crate::tasks::key(self.project.as_deref(), &self.work_dir(self.project.as_deref()));
         let (d, n) = crate::tasks::count(&crate::tasks::load(&key));
         let chip = crate::tasks::label(d, n);
-        // Short of room, the task count goes first, so the project stays.
-        let with = format!("{}   {right}", if n > 0 && d == n { green(&chip) } else { cyan(&chip) });
-        let right = if 12 + vlen(&title) + vlen(&with) + 1 <= term::size().0 { with } else { right };
-        const HINTS: Hints = &[("^S", "send"), ("/", "commands"), ("^P", "project"), ("^T", "promptlates"), ("^G", "agents"), ("^R", "sessions"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
+        let tasks = if n > 0 && d == n { green(&chip) } else { cyan(&chip) };
+        let place = right;
+        // Short of room, the threads and tasks go first, so the project stays.
+        let ww = term::size().0.saturating_sub(1);
+        let full = format!("{threads}{}{tasks}   {place}", " ".repeat(THREADS_GAP));
+        let fits = 12 + vlen(&title) + vlen(&full) + 1 <= ww;
+        let right = if fits { full } else { place.clone() };
+        // Where a click on the header goes: agent, promptlate, threads, project or stack.
+        let a_end = 12 + 6 + vlen(&self.agent().map(|a| a.label.clone()).unwrap_or_else(|| "none".into()));
+        let t_start = a_end + 3;
+        let t_end = t_start + 11 + vlen(self.cfg.active_template.as_deref().unwrap_or("none"));
+        let r_end = ww;
+        let r_start = r_end.saturating_sub(vlen(&right));
+        self.head_hits = vec![(12, a_end, Hit::Agent), (t_start, t_end, Hit::Promptlate), (r_end.saturating_sub(vlen(&place)), r_end, Hit::Place)];
+        if fits { self.head_hits.push((r_start, r_start + vlen(&threads), Hit::Threads)); }
+        const HINTS: Hints = &[("^S", "send"), ("/", "commands"), ("⇧Tab", "access"), ("^P", "project"), ("^T", "promptlates"), ("^G", "agents"), ("^R", "sessions"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
         let mut sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S. Type / for commands.", vec![]);
         // The command list: for the / menu, the highlighting and the cards.
         let agent = self.agent().cloned();
@@ -488,6 +544,7 @@ impl App {
         match name {
             "sessions" => self.open_sessions()?,
             "resume" => self.open_resume()?,
+            "mcp" => { self.open_mcp()?; }
             "threads" => {
                 // The active stack's or project's threads; with none there yet, every thread.
                 let of = match (self.stack_by(self.stack.as_deref()), self.project_by(self.project.as_deref())) {
@@ -520,8 +577,92 @@ impl App {
         Ok(false)
     }
 
+    /// Clicks, drags and the wheel in the editor. None: not a mouse event.
+    fn main_mouse(&mut self, k: &Key) -> io::Result<Option<bool>> {
+        let pos = |x: u16, y: u16| (x as usize, y as usize);
+        match k.k {
+            K::Click(x, y) => {
+                let (x, y) = pos(x, y);
+                self.sel = None;
+                if y == 0 {
+                    if let Some(h) = self.head_hits.iter().find(|(a, b, _)| x >= *a && x < *b).map(|t| t.2) {
+                        return self.open_hit(h).map(Some);
+                    }
+                } else if let Some((line, col)) = text_pos(x, y) {
+                    self.ed.row = line;
+                    self.ed.col = col;
+                    self.sel = Some(((x, y), (x, y)));
+                    self.selecting = true;
+                }
+                Ok(Some(false))
+            }
+            K::Drag(x, y) => {
+                if let (true, Some(s)) = (self.selecting, self.sel.as_mut()) { s.1 = pos(x, y); }
+                Ok(Some(false))
+            }
+            K::Release(x, y) => {
+                if !self.selecting { return Ok(Some(false)); }
+                self.selecting = false;
+                let Some((a, _)) = self.sel else { return Ok(Some(false)) };
+                let b = pos(x, y);
+                if a == b { self.sel = None; return Ok(Some(false)); }
+                self.sel = Some((a, b));
+                let (Some(p), Some(q)) = (text_pos(a.0, a.1), text_pos(b.0, b.1)) else { return Ok(Some(false)) };
+                let text = self.text_between(p, q);
+                if !text.is_empty() {
+                    let how = if crate::clip::copy(&text) { "" } else { " (through the terminal)" };
+                    self.set_status(format!("Copied {} characters{how}.", text.chars().count()), false);
+                }
+                Ok(Some(false))
+            }
+            K::WheelUp | K::WheelDown => {
+                for _ in 0..3 { if k.k == K::WheelUp { self.ed.up() } else { self.ed.down() } }
+                Ok(Some(false))
+            }
+            _ => {
+                // Any key ends a selection; the copy stays on the clipboard.
+                self.sel = None;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The editor text between two (line, column) points, in either order.
+    fn text_between(&self, p: (usize, usize), q: (usize, usize)) -> String {
+        let (s, e) = if p <= q { (p, q) } else { (q, p) };
+        let mut out = String::new();
+        for l in s.0..=e.0.min(self.ed.lines.len().saturating_sub(1)) {
+            let line = &self.ed.lines[l];
+            let from = if l == s.0 { s.1.min(line.len()) } else { 0 };
+            let to = if l == e.0 { e.1.min(line.len()) } else { line.len() };
+            out.extend(line[from..to.max(from)].iter());
+            if l != e.0 { out.push('\n'); }
+        }
+        out
+    }
+
+    /// Open what a header click points at.
+    fn open_hit(&mut self, h: Hit) -> io::Result<bool> {
+        match h {
+            Hit::Agent => self.open_agents()?,
+            Hit::Promptlate => self.open_templates()?,
+            Hit::Place => self.open_projects()?,
+            Hit::Threads => return self.main_command("threads"),
+        }
+        Ok(false)
+    }
+
     /// Returns true to quit.
     fn main_key(&mut self, k: Key) -> io::Result<bool> {
+        if let Some(quit) = self.main_mouse(&k)? { return Ok(quit); }
+        // Shift+Tab changes the access mode. (Backspace after a list marker still outdents.)
+        if k.k == K::BackTab {
+            let a = Access::parse(&self.cfg.access).next();
+            self.cfg.access = a.as_str().into();
+            store::save_config(&self.cfg);
+            self.set_status(format!("{}: {}.", cap(a.label()), a.blurb()), false);
+            return Ok(false);
+        }
         if let Some(p) = self.menu.key(&mut self.ed, &k) {
             if let slash::Pick::Run(c) = p { return self.main_command(&c.name); }
             return Ok(false);
@@ -1495,7 +1636,8 @@ impl App {
   Ctrl+B                     bullet on / off for this line
   Ctrl+L                     numbered item on / off
   Ctrl+X                     checkbox on / off, and ticks [ ] / [x]
-  Tab / Shift+Tab            indent / outdent (list items nest)
+  Tab / Backspace            indent / outdent (Backspace right after a list marker)
+  Shift+Tab                  access: full access, can edit files, asks first
   Enter on an empty item     ends the list
   Backspace after a bullet   removes the bullet
   Alt+Up / Alt+Down          move the line up / down
@@ -1519,8 +1661,9 @@ MODES (Ctrl+O, or m on the send screen)
                 line, Ctrl+S sends, Esc stops it or goes back)
   interactive   opens the agent's own interface with your prompt
   headless      runs it once and prints the answer
-  Access (inside promptpad): read only, can edit files, or full access. Change it
-  in settings, with a on the send screen, or Ctrl+O during a chat.
+  Access (inside promptpad): full access, can edit files, or asks first (it asks
+  you before each edit or command). Shift+Tab changes it, in the editor and in a
+  chat; the borders turn red, magenta or cyan to match.
   In a chat: Ctrl+↑ picks a tool call, Enter opens it. Subagents and what
   they are doing show on the right in wide windows; F2 hides or shows them.
   Tasks: each project keeps a task list. F4 (or the “2/5 tasks done” in
@@ -1596,6 +1739,26 @@ FILES
 mod look {
     use super::*;
 
+    #[test]
+    fn borders_show_the_access_mode() {
+        let plain = footer(&None, 60, &[], "");
+        assert!(!strip(&plain[0]).contains("full access") && plain[0].contains("\x1b[90m"), "gray, unnamed: {:?}", plain[0]);
+        {
+            let _e = EdgeGuard::new(Access::Full.edge());
+            let f = footer(&None, 60, &[], "");
+            assert!(strip(&f[0]).contains("⏵ full access (⇧Tab)") && f[0].contains("\x1b[31m"), "red and named: {:?}", f[0]);
+            assert!(rule(10).contains("\x1b[31m"));
+        }
+        {
+            let _e = EdgeGuard::new(Access::Edits.edge());
+            assert!(rule(10).contains("\x1b[35m") && strip(&footer(&None, 60, &[], "")[0]).contains("can edit files"));
+        }
+        let _e = EdgeGuard::new(Access::Ask.edge());
+        assert!(rule(10).contains("\x1b[36m") && strip(&footer(&None, 60, &[], "")[0]).contains("asks first"));
+        drop(_e);
+        assert!(rule(10).contains("\x1b[90m"), "back to gray once the editor is drawn");
+    }
+
     /// PROMPTPAD_HOME=<empty dir> PP_TEST_SIZE=110x26 cargo test look -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1611,7 +1774,10 @@ mod look {
         ], ..Default::default() }];
         app.stack = Some("shop".into());
         println!("access {} promptlate {:?}", app.cfg.access, app.cfg.active_template);
-        for r in app.render_main().rows { println!("|{}", strip(&r)); }
+        let rows = app.render_main().rows;
+        let head: Vec<char> = strip(&rows[0]).chars().collect();
+        for (a, b, h) in app.head_hits.clone() { println!("{h:?} -> {:?}", head[a..b.min(head.len())].iter().collect::<String>()); }
+        for r in rows { println!("|{}", strip(&r)); }
         println!("{}", app.with_stack(Some("shop"), "Add a coupon field".into()));
     }
 }

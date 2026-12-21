@@ -130,7 +130,7 @@ pub fn join_lr(l: &str, r: &str, w: usize, fill: char) -> String {
     let used = vlen(l) + vlen(r);
     if used + 1 > w { return fit(l, w); }
     let gap: String = std::iter::repeat(fill).take(w - used).collect();
-    let gap = if fill == ' ' { gap } else { gray(&gap) };
+    let gap = if fill == ' ' { gap } else { edge(&gap) };
     format!("{l}{gap}{r}")
 }
 
@@ -311,3 +311,28 @@ pub fn diff_del(s: &str, w: usize) -> String { format!("\x1b[91;48;5;52m{}\x1b[3
 /// An added line of a diff: green on a dark green band as wide as `w`.
 pub fn diff_add(s: &str, w: usize) -> String { format!("\x1b[92;48;5;22m{}\x1b[39;49m", pad(s, w)) }
 fn pad(s: &str, w: usize) -> String { let n = vlen(s); if n >= w { s.to_string() } else { format!("{s}{}", " ".repeat(w - n)) } }
+
+// ---- the border colour ---------------------------------------------------------------
+
+thread_local! {
+    /// The colour promptpad's borders take while the editor or a chat is drawn: it shows
+    /// the access mode (0: plain gray, 1: red, 2: magenta, 3: cyan).
+    static EDGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// A border piece, in the current border colour.
+pub fn edge(s: &str) -> String {
+    match edge_code() { 1 => red(s), 2 => magenta(s), 3 => cyan(s), _ => gray(s) }
+}
+
+/// The border colour now: 0 while it's the usual gray.
+pub fn edge_code() -> u8 { EDGE.with(|e| e.get()) }
+
+/// Borders take colour `code` until this is dropped.
+pub struct EdgeGuard;
+impl EdgeGuard {
+    pub fn new(code: u8) -> EdgeGuard { EDGE.with(|e| e.set(code)); EdgeGuard }
+}
+impl Drop for EdgeGuard {
+    fn drop(&mut self) { EDGE.with(|e| e.set(0)); }
+}

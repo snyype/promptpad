@@ -119,6 +119,10 @@ pub struct Agent {
 pub struct AgentsDb {
     #[serde(default)]
     pub agents: Vec<Agent>,
+    /// Agent kinds promptpad already added on its own when it found them installed,
+    /// so one you delete stays deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]

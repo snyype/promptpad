@@ -68,6 +68,19 @@ pub static PRESETS: &[Preset] = &[
         profile_env: Some("CODEX_HOME"),
     },
     Preset {
+        kind: "grok",
+        label: "Grok",
+        title: "xAI Grok CLI",
+        blurb: "Log in with your Grok account.",
+        command: "grok",
+        args: &["{prompt}"],
+        headless: &["-p", "{prompt}"],
+        login: Some(&["login"]),
+        login_note: Some("Running \"grok login\". A browser window opens so you can sign in to Grok."),
+        install: None,
+        profile_env: None,
+    },
+    Preset {
         kind: "gemini",
         label: "Gemini CLI",
         title: "Google Gemini CLI",
@@ -96,6 +109,18 @@ pub static PRESETS: &[Preset] = &[
 ];
 
 pub fn preset(kind: &str) -> Option<&'static Preset> { PRESETS.iter().find(|p| p.kind == kind) }
+
+/// The command to run an agent by: its name when it's on PATH, otherwise where its
+/// installer puts it. Grok installs to ~/.grok/bin without adding that to PATH.
+pub fn installed_path(cmd: &str) -> String {
+    if which(cmd).is_some() { return cmd.to_string(); }
+    let home = store::home_dir();
+    let spots: &[PathBuf] = match cmd {
+        "grok" => &[home.join(".grok").join("bin").join(if cfg!(windows) { "grok.exe" } else { "grok" })],
+        _ => &[],
+    };
+    spots.iter().find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| cmd.to_string())
+}
 
 // ---- finding programs ------------------------------------------------------
 
@@ -200,6 +225,21 @@ pub(crate) fn spawn_inherit(a: &Agent, args: Vec<String>, cwd: &Path) -> io::Res
     Ok(c.status()?.code().unwrap_or(-1))
 }
 
+/// What `<agent> mcp list` prints in `cwd`: the agent's MCP servers and whether they
+/// connect. Claude, Codex, Grok and Gemini all have the command.
+pub fn mcp_list(a: &Agent, cwd: &Path) -> Result<String, String> {
+    let (prog, args) = resolve(&a.command, vec!["mcp".into(), "list".into()]).map_err(|e| format!("{} can't be started: {e}", a.label))?;
+    let mut c = Command::new(prog);
+    c.args(args).current_dir(cwd).stdin(std::process::Stdio::null());
+    apply_env(a, &mut c).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); } // no console window
+    let out = c.output().map_err(|e| format!("{} can't be started: {e}", a.label))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() && text.trim().is_empty() { return Err(format!("{} mcp list failed.", a.label)); }
+    Ok(text)
+}
+
 pub fn run(a: &Agent, prompt: &str, mode: &str, cwd: &Path, full: bool) -> io::Result<i32> {
     let tpl = if mode == "headless" && !a.headless_args.is_empty() { &a.headless_args } else { &a.args };
     let pf = &store::paths().last_prompt;
@@ -215,6 +255,9 @@ fn launch_args(a: &Agent, tpl: &[String], prompt: &str, prompt_file: &str, full:
     let mut args: Vec<String> = tpl.iter().map(|x| x.replace("{promptFile}", prompt_file).replace("{prompt}", prompt)).collect();
     if full && a.kind == "claude" && !args.iter().any(|x| x == "--dangerously-skip-permissions") {
         args.insert(0, "--dangerously-skip-permissions".into());
+    }
+    if full && a.kind == "grok" && !args.iter().any(|x| x == "--always-approve") {
+        args.insert(0, "--always-approve".into());
     }
     args
 }
@@ -263,7 +306,7 @@ pub fn create(kind: &str, id: &str, o: NewAgent) -> Agent {
         id: id.to_string(),
         kind: kind.to_string(),
         label: if o.label.is_empty() { p.label.to_string() } else { o.label },
-        command: o.command.unwrap_or_else(|| p.command.to_string()),
+        command: o.command.unwrap_or_else(|| installed_path(p.command)),
         args: o.args.unwrap_or_else(|| v(p.args)),
         headless_args: o.headless.unwrap_or_else(|| v(p.headless)),
         login_args: p.login.map(v),
@@ -273,11 +316,32 @@ pub fn create(kind: &str, id: &str, o: NewAgent) -> Agent {
     }
 }
 
+/// Agents that came after your setup was made: added once when promptpad finds them
+/// installed (Grok so far). Returns true when the list changed.
+pub fn add_found(db: &mut AgentsDb) -> bool {
+    let mut changed = false;
+    for kind in ["grok"] {
+        if db.found.iter().any(|k| k == kind) { continue; }
+        let path = installed_path(kind);
+        if which(&path).is_none() { continue; }
+        db.found.push(kind.into());
+        changed = true;
+        if db.agents.iter().any(|a| a.kind == kind) { continue; }
+        let mut id = kind.to_string();
+        let mut n = 2;
+        while db.agents.iter().any(|a| a.id == id) { id = format!("{kind}-{n}"); n += 1; }
+        db.agents.push(create(kind, &id, NewAgent::default()));
+    }
+    changed
+}
+
 pub fn default_db() -> AgentsDb {
     let mut agents = vec![create("claude", "claude", NewAgent::default())];
     if which("codex").is_some() { agents.push(create("codex", "codex", NewAgent::default())); }
     if which("gemini").is_some() { agents.push(create("gemini", "gemini", NewAgent::default())); }
-    AgentsDb { agents }
+    if which(&installed_path("grok")).is_some() { agents.push(create("grok", "grok", NewAgent::default())); }
+    let found = agents.iter().filter(|a| a.kind == "grok").map(|a| a.kind.clone()).collect();
+    AgentsDb { agents, found }
 }
 
 /// Split an argument string like a shell would (quotes group words).
@@ -363,6 +427,17 @@ mod tests {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn grok_is_added_once() {
+        let mut db = AgentsDb { agents: vec![create("claude", "claude", NewAgent::default())], found: vec![] };
+        if which(&installed_path("grok")).is_none() { return; }
+        assert!(add_found(&mut db));
+        assert_eq!(db.agents.iter().filter(|a| a.kind == "grok").count(), 1);
+        db.agents.retain(|a| a.kind != "grok");
+        assert!(!add_found(&mut db), "deleted stays deleted");
+        assert!(db.agents.iter().all(|a| a.kind != "grok"));
+    }
 
     #[test]
     fn full_access_skips_claude_permissions() {

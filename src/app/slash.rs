@@ -17,6 +17,9 @@ pub(super) enum Src {
     /// A prompt file promptpad fills in and sends, for agents that don't
     /// expand commands when run in the background (Codex prompts).
     Expand(String, PathBuf),
+    /// A Codex skill and its SKILL.md: sent as a request to use it, since Codex in
+    /// the background has no slash commands.
+    FileSkill(String, PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,7 +36,7 @@ impl Cmd {
         match &self.src {
             Src::Ours => cyan("✦ promptpad"),
             Src::Agent(a) | Src::Expand(a, _) => yellow(&format!("● {a}")),
-            Src::Skill(a) => green(&format!("★ {a} skill")),
+            Src::Skill(a) | Src::FileSkill(a, _) => green(&format!("★ {a} skill")),
         }
     }
 }
@@ -42,6 +45,7 @@ impl Cmd {
 pub(super) const MAIN: &[(&str, &str)] = &[
     ("sessions", "past sessions and their prompts"),
     ("threads", "this project's or stack's threads; pick one to reopen"),
+    ("mcp", "the agent's MCP servers and whether they connect"),
     ("resume", "reopen any chat you had inside promptpad"),
     ("subagents", "pick a subagent for the agent to use"),
     ("projects", "projects, stacks, threads and skills"),
@@ -56,9 +60,10 @@ pub(super) const MAIN: &[(&str, &str)] = &[
 pub(super) const CHAT: &[(&str, &str)] = &[
     ("clear", "clear the screen and start a fresh conversation"),
     ("threads", "switch to another thread here, or start a new one"),
+    ("mcp", "the agent's MCP servers and whether they connect"),
     ("tasks", "this project's tasks (F4); /tasks [ ] Add a login page adds one"),
     ("subagents", "pick a subagent for the agent to use"),
-    ("access", "what the agent may do: read, edits or full"),
+    ("access", "what the agent may do: ask, edits or full (Shift+Tab)"),
     ("help", "list these commands"),
     ("exit", "back to the editor"),
 ];
@@ -97,6 +102,19 @@ pub(super) fn agent_commands(agent: &Agent, dir: &Path) -> Vec<Cmd> {
                 None => std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| store::home_dir().join(".codex")),
             };
             commands_in(&home.join("prompts"), "prompts:", &mut out, 2, &|p| Src::Expand(label.clone(), p.to_path_buf()));
+            // Codex's own commands that work outside its interface.
+            out.push(Cmd { name: "review".into(), desc: "Codex reviews your uncommitted changes; /review <what to check> gives it your own instructions".into(), src: Src::Agent(label.clone()) });
+            out.push(Cmd { name: "init".into(), desc: "Codex writes an AGENTS.md guide for this repository".into(), src: Src::Agent(label.clone()) });
+            // Skills: the project's first, then yours, then those from plugins.
+            let mut roots = vec![dir.join(".codex").join("skills"), dir.join(".agents").join("skills"), home.join("skills"), store::home_dir().join(".agents").join("skills")];
+            roots.extend(codex_plugin_skill_dirs(&home));
+            for r in roots { file_skills_in(&r, &mut out, &label); }
+        }
+        Flavor::Grok => {
+            let home = store::home_dir().join(".grok");
+            for r in [dir.join(".grok").join("skills"), dir.join(".agents").join("skills"), home.join("skills"), home.join("managed-skills"), home.join("bundled").join("skills"), store::home_dir().join(".agents").join("skills")] {
+                file_skills_in(&r, &mut out, &label);
+            }
         }
         Flavor::Plain => {}
     }
@@ -119,6 +137,36 @@ fn commands_in(d: &Path, prefix: &str, out: &mut Vec<Cmd>, depth: usize, src: &d
             let (_, desc) = skills::parse(&text, &p);
             out.push(Cmd { name: format!("{prefix}{stem}"), desc, src: src(&p) });
         }
+    }
+}
+
+/// The skills folders of Codex's installed plugins: plugins/cache/<source>/<plugin>/<version>/skills,
+/// newest version only.
+fn codex_plugin_skill_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let Ok(sources) = fs::read_dir(home.join("plugins").join("cache")) else { return out };
+    for src in sources.flatten() {
+        let Ok(plugins) = fs::read_dir(src.path()) else { continue };
+        for p in plugins.flatten() {
+            let Ok(versions) = fs::read_dir(p.path()) else { continue };
+            let mut vs: Vec<PathBuf> = versions.flatten().map(|v| v.path()).filter(|v| v.join("skills").is_dir()).collect();
+            vs.sort_by_key(|v| version_key(&v.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            if let Some(v) = vs.pop() { out.push(v.join("skills")); }
+        }
+    }
+    out
+}
+
+/// "1.10.2-beta" sorts after "1.9.0": numbers compared as numbers.
+fn version_key(v: &str) -> Vec<u64> { v.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(0)).collect() }
+
+fn file_skills_in(d: &Path, out: &mut Vec<Cmd>, agent: &str) {
+    let Ok(rd) = fs::read_dir(d) else { return };
+    for e in rd.flatten() {
+        let file = e.path().join("SKILL.md");
+        let Ok(text) = fs::read_to_string(&file) else { continue };
+        let (name, desc) = skills::parse(&text, &file);
+        out.push(Cmd { name, desc, src: Src::FileSkill(agent.into(), file) });
     }
 }
 
@@ -313,6 +361,48 @@ mod tests {
     }
 
     #[test]
+    fn codex_skills_from_plugins_and_folders() {
+        let home = std::env::temp_dir().join(format!("pp-codex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let skill = |dir: PathBuf, name: &str| { fs::create_dir_all(&dir).unwrap(); fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: does {name}\n---\nbody")).unwrap(); };
+        skill(home.join("plugins/cache/src/pets/0.1.9/skills/pets"), "old-pets");
+        skill(home.join("plugins/cache/src/pets/0.1.10/skills/pets"), "pets");
+        skill(home.join("skills/mine"), "mine");
+        let dirs = codex_plugin_skill_dirs(&home);
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs[0].ends_with(Path::new("0.1.10").join("skills")), "the newest version wins: {dirs:?}");
+        let mut out = vec![];
+        for d in dirs.iter().chain(std::iter::once(&home.join("skills"))) { file_skills_in(d, &mut out, "Codex"); }
+        let names: Vec<&str> = out.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["pets", "mine"]);
+        assert!(out[0].badge().contains("Codex skill"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_skill_and_init_prompts() {
+        let codex = crate::agents::create("codex", "codex", crate::agents::NewAgent::default());
+        let dir = std::env::temp_dir().join(format!("pp-codex-proj-{}", std::process::id()));
+        let sk = dir.join(".agents/skills/visualize");
+        fs::create_dir_all(&sk).unwrap();
+        fs::write(sk.join("SKILL.md"), "---\nname: visualize\ndescription: charts\n---\n").unwrap();
+        let p = prepare(&codex, &dir, "/visualize sales by month").unwrap();
+        assert!(p.starts_with("$visualize sales by month\n\nUse the visualize skill for this."), "{p}");
+        assert!(p.contains("SKILL.md"));
+        let init = prepare(&codex, &dir, "/init").unwrap();
+        assert!(init.contains("AGENTS.md"), "{init}");
+        assert_eq!(prepare(&codex, &dir, "/review").as_deref(), Some("/review"), "review goes to Codex's review mode");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_codex_commands() {
+        let codex = crate::agents::create("codex", "codex", crate::agents::NewAgent::default());
+        for c in agent_commands(&codex, Path::new(".")) { println!("CMD /{} | {}", c.name, c.desc.chars().take(70).collect::<String>()); }
+    }
+
+    #[test]
     fn typing_and_matching() {
         let mut ed = Editor::new("/rev");
         assert_eq!(typed(&ed).as_deref(), Some("rev"));
@@ -354,6 +444,9 @@ pub(super) fn claude_home(agent: &Agent) -> PathBuf {
 /// not one of the agent's commands, so it goes through the promptlate as usual.
 /// Some: send this as written (Claude Code expands it), or the filled-in
 /// prompt file for agents that don't expand commands themselves.
+/// What Codex's /init asks for, sent as a prompt since Codex in the background has no /init.
+const CODEX_INIT: &str = "Look through this repository and write a file named AGENTS.md at its root: a short guide for AI agents and new contributors. Cover how the project is laid out, how to build, run and test it, the code style and naming it uses, and anything a newcomer would trip over. Keep it to what is true of this repository, and keep it brief.";
+
 pub(super) fn prepare(agent: &Agent, dir: &Path, text: &str) -> Option<String> {
     let (name, args) = split(text)?;
     let cmd = agent_commands(agent, dir).into_iter().find(|c| c.name.to_lowercase() == name)?;
@@ -362,6 +455,17 @@ pub(super) fn prepare(agent: &Agent, dir: &Path, text: &str) -> Option<String> {
             let raw = fs::read_to_string(file).ok()?;
             Some(fill(strip_front_matter(&raw), &args))
         }
+        // $name is how Codex itself calls a skill; the path makes sure the agent can read it.
+        Src::FileSkill(_, file) => {
+            let ask = format!("Use the {} skill for this. Its instructions are in {}.", cmd.name, file.display());
+            Some(match (session::flavor(agent), args.is_empty()) {
+                (Flavor::Codex, true) => format!("${}\n\n{ask}", cmd.name),
+                (Flavor::Codex, false) => format!("${} {args}\n\n{ask}", cmd.name),
+                (_, true) => ask,
+                (_, false) => format!("{args}\n\n{ask}"),
+            })
+        }
+        Src::Agent(_) if session::flavor(agent) == Flavor::Codex && cmd.name == "init" => Some(format!("{CODEX_INIT}{}", if args.is_empty() { String::new() } else { format!("\n\n{args}") })),
         _ => Some(text.trim().to_string()),
     }
 }
@@ -585,7 +689,7 @@ pub(super) fn cards(used: &[&Cmd], w: usize) -> Vec<String> {
     let mut line: [String; 3] = Default::default();
     let mut line_w = 0;
     for c in used {
-        let (badge, paint): (&str, fn(&str) -> String) = match c.src { Src::Skill(_) => ("skill", green), _ => ("command", yellow) };
+        let (badge, paint): (&str, fn(&str) -> String) = match c.src { Src::Skill(_) | Src::FileSkill(..) => ("skill", green), _ => ("command", yellow) };
         let name: String = format!("/{}", c.name).chars().take(34).collect();
         let inner = ("used: ".len() + name.chars().count() + 2).max(badge.len() + 6);
         let cw = inner + 2;

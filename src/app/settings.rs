@@ -24,13 +24,88 @@ fn mode_help(m: &str) -> &'static str {
 /// Step through `n` choices; `dir` is -1 or +1.
 fn step(i: usize, n: usize, dir: isize) -> usize { ((i as isize + dir).rem_euclid(n.max(1) as isize)) as usize }
 
+/// MCP lists already fetched or being fetched, by agent and folder: None while running.
+static MCP: std::sync::Mutex<Vec<(String, Option<Result<String, String>>)>> = std::sync::Mutex::new(Vec::new());
+
+/// The tab row of Settings: General | MCP servers.
+fn settings_tabs(active: usize) -> String {
+    let tab = |i: usize, name: &str| if i == active { inv(&bold(&format!(" {name} "))) } else { gray(&format!(" {name} ")) };
+    format!("  {}  {}   {}", tab(0, "General"), tab(1, "MCP servers"), gray("Tab switches"))
+}
+
+/// The MCP list of `a` in `dir`: fetched in the background the first time (and on `fresh`).
+fn mcp_state(a: &Agent, dir: &str, fresh: bool) -> Option<Result<String, String>> {
+    let key = format!("{}|{dir}", a.id);
+    let mut m = MCP.lock().ok()?;
+    if let Some(i) = m.iter().position(|e| e.0 == key) {
+        if !fresh || m[i].1.is_none() { return m[i].1.clone(); }
+        m.remove(i);
+    }
+    m.push((key.clone(), None));
+    let (a, d) = (a.clone(), dir.to_string());
+    std::thread::spawn(move || {
+        let r = crate::agents::mcp_list(&a, Path::new(&d));
+        if let Ok(mut m) = MCP.lock() { if let Some(e) = m.iter_mut().find(|e| e.0 == key) { e.1 = Some(r); } }
+    });
+    None
+}
+
+/// One line of `mcp list` output, coloured by what it says.
+fn mcp_line(l: &str) -> String {
+    let low = l.to_lowercase();
+    if l.contains('✔') || l.contains('✓') || low.contains("connected") && !low.contains("not connected") && !low.contains("disconnected") { green(l) }
+    else if l.contains('✗') || l.contains('✘') || low.contains("failed") || low.contains("error") || low.contains("disconnected") { red(l) }
+    else if low.contains("needs") || low.contains("auth") || low.contains("pending") { yellow(l) }
+    else { l.to_string() }
+}
+
 impl App {
-    pub(super) fn open_settings(&mut self) -> io::Result<()> {
+    /// The MCP servers tab, also opened by /mcp.
+    pub(super) fn open_mcp(&mut self) -> io::Result<()> { self.settings_at(1) }
+
+    pub(super) fn open_settings(&mut self) -> io::Result<()> { self.settings_at(0) }
+
+    fn settings_at(&mut self, mut tab: usize) -> io::Result<()> {
         let mut sel = 0usize;
         loop {
             let (w, h) = term::size();
             let ww = w.saturating_sub(1);
-            let mut rows = vec![header(&bold("Settings"), &gray("saved as you change them"), ww), rule(ww), String::new()];
+            let mut rows = vec![header(&bold("Settings"), &gray("saved as you change them"), ww), rule(ww), settings_tabs(tab), String::new()];
+            if tab == 1 {
+                let dir = self.work_dir(self.project.as_deref());
+                match self.agent().cloned() {
+                    None => rows.push(gray("  No agent is set up. Add one with Ctrl+G.")),
+                    Some(a) => {
+                        rows.push(format!("  {} {}  {}", bold("MCP servers of"), cyan(&a.label), gray(&format!("in {}", short_path(&dir, 50)))));
+                        rows.push(String::new());
+                        match mcp_state(&a, &dir, false) {
+                            None => rows.push(gray(&format!("  Asking {} which MCP servers it has…", a.label))),
+                            Some(Err(e)) => rows.push(red(&format!("  {e}"))),
+                            Some(Ok(t)) => {
+                                let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty() && !l.contains("Checking MCP server health")).collect();
+                                if lines.is_empty() { rows.push(gray("  No MCP servers.")); }
+                                for l in lines { for p in wrap_plain(l.trim_end(), ww.saturating_sub(4)) { rows.push(format!("  {}", mcp_line(&p))); } }
+                            }
+                        }
+                        rows.push(String::new());
+                        rows.push(gray(&format!("  This is what \"{} mcp list\" reports. Add or remove servers with the agent's own mcp commands.", a.command.rsplit(['/', '\\']).next().unwrap_or(&a.command).trim_end_matches(".exe"))));
+                    }
+                }
+                rows.resize(h.saturating_sub(2), String::new());
+                rows.extend(footer(&self.st(), ww, &[("Tab", "general"), ("r", "check again"), ("Esc", "back")], ""));
+                draw(&Screen { rows, cursor: None })?;
+                for k in self.keys()? {
+                    match k.k {
+                        K::Esc => return Ok(()),
+                        K::Char('q') if k.ctrl => return Ok(()),
+                        K::Char('o') if k.ctrl => return Ok(()),
+                        K::Tab | K::BackTab => tab = 0,
+                        K::Char('r') => if let Some(a) = self.agent().cloned() { let d = self.work_dir(self.project.as_deref()); mcp_state(&a, &d, true); },
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             for (i, r) in ROWS.iter().enumerate() {
                 let (name, value, note) = self.setting(*r);
                 let on = i == sel;
@@ -44,7 +119,7 @@ impl App {
             rows.push(gray(&format!("  Data folder: {}", store::paths().root.display())));
             rows.push(gray(&format!("  promptpad {}. Run promptpad update in a terminal to get the latest version.", env!("CARGO_PKG_VERSION"))));
             rows.resize(h.saturating_sub(2), String::new());
-            rows.extend(footer(&self.st(), ww, &[("↑/↓", "choose"), ("←/→ or Enter", "change"), ("Esc", "back")], ""));
+            rows.extend(footer(&self.st(), ww, &[("↑/↓", "choose"), ("←/→ or Enter", "change"), ("Tab", "MCP servers"), ("Esc", "back")], ""));
             draw(&Screen { rows, cursor: None })?;
 
             for k in self.keys()? {
@@ -53,7 +128,8 @@ impl App {
                     K::Char('q') if k.ctrl => return Ok(()),
                     K::Char('o') if k.ctrl => return Ok(()),
                     K::Up => sel = step(sel, ROWS.len(), -1),
-                    K::Down | K::Tab => sel = step(sel, ROWS.len(), 1),
+                    K::Down => sel = step(sel, ROWS.len(), 1),
+                    K::Tab | K::BackTab => tab = 1,
                     K::Left => self.change(ROWS[sel], -1),
                     K::Right | K::Enter | K::Char(' ') => self.change(ROWS[sel], 1),
                     _ => {}
@@ -109,7 +185,7 @@ impl App {
                 self.cfg.mode = MODES[step(i, MODES.len(), dir)].into();
             }
             Row::Access => {
-                let all = [Access::ReadOnly, Access::Edits, Access::Full];
+                let all = [Access::Ask, Access::Edits, Access::Full];
                 let i = all.iter().position(|a| *a == Access::parse(&self.cfg.access)).unwrap_or(1);
                 self.cfg.access = all[step(i, all.len(), dir)].as_str().into();
             }

@@ -17,39 +17,45 @@ use std::time::Duration;
 // ---- access levels --------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Access { ReadOnly, Edits, Full }
+pub enum Access { Ask, Edits, Full }
 
 impl Access {
     pub fn parse(s: &str) -> Access {
-        match s { "read-only" => Access::ReadOnly, "full" => Access::Full, _ => Access::Edits }
+        // "read-only" is what earlier versions saved for the mode that is now "ask".
+        match s { "ask" | "read-only" => Access::Ask, "full" => Access::Full, _ => Access::Edits }
     }
     pub fn as_str(self) -> &'static str {
-        match self { Access::ReadOnly => "read-only", Access::Edits => "edits", Access::Full => "full" }
+        match self { Access::Ask => "ask", Access::Edits => "edits", Access::Full => "full" }
     }
     pub fn label(self) -> &'static str {
-        match self { Access::ReadOnly => "read only", Access::Edits => "can edit files", Access::Full => "full access" }
+        match self { Access::Ask => "asks first", Access::Edits => "can edit files", Access::Full => "full access" }
     }
     pub fn blurb(self) -> &'static str {
         match self {
-            Access::ReadOnly => "reads and answers; edits and commands are blocked",
-            Access::Edits => "edits files in the project; commands are blocked",
+            Access::Ask => "asks you before it edits a file or runs a command",
+            Access::Edits => "edits files without asking; asks before running commands",
             Access::Full => "edits files and runs any command without asking",
         }
     }
     pub fn next(self) -> Access {
-        match self { Access::ReadOnly => Access::Edits, Access::Edits => Access::Full, Access::Full => Access::ReadOnly }
+        // Shift+Tab's order: full access, can edit files, asks first.
+        match self { Access::Full => Access::Edits, Access::Edits => Access::Ask, Access::Ask => Access::Full }
     }
+    /// The colour of promptpad's borders in this mode: red, magenta or cyan (see style::edge).
+    pub fn edge(self) -> u8 { match self { Access::Full => 1, Access::Edits => 2, Access::Ask => 3 } }
+    pub fn of_edge(code: u8) -> Option<Access> { [Access::Full, Access::Edits, Access::Ask].into_iter().find(|a| a.edge() == code) }
 }
 
 // ---- which output format an agent speaks ------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Flavor { Claude, Codex, Plain }
+pub enum Flavor { Claude, Codex, Grok, Plain }
 
 pub fn flavor(a: &Agent) -> Flavor {
     match a.kind.as_str() {
         "claude" | "claude-api" => Flavor::Claude,
         "codex" => Flavor::Codex,
+        "grok" => Flavor::Grok,
         _ => Flavor::Plain,
     }
 }
@@ -68,6 +74,7 @@ pub fn takeover_args(a: &Agent, session: &str) -> Option<Vec<String>> {
     match flavor(a) {
         Flavor::Claude => Some(vec!["--resume".into(), session.into()]),
         Flavor::Codex => Some(vec!["resume".into(), session.into()]),
+        Flavor::Grok => Some(vec!["--resume".into(), session.into()]),
         Flavor::Plain => None,
     }
 }
@@ -83,7 +90,7 @@ pub fn build_args(a: &Agent, prompt: &str, access: Access, session: Option<&str>
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     match flavor(a) {
         Flavor::Claude => {
-            let mode = match access { Access::ReadOnly => "default", Access::Edits => "acceptEdits", Access::Full => "bypassPermissions" };
+            let mode = match access { Access::Ask => "default", Access::Edits => "acceptEdits", Access::Full => "bypassPermissions" };
             // Messages go both ways on stdin and stdout, so Claude can ask promptpad for
             // approval and ask the user its questions instead of refusing.
             let mut v = s(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
@@ -96,11 +103,38 @@ pub fn build_args(a: &Agent, prompt: &str, access: Access, session: Option<&str>
             (v, Some(format!("{hello}\n{}", user_message(prompt))))
         }
         Flavor::Codex => {
-            let sandbox = match access { Access::ReadOnly => "read-only", Access::Edits => "workspace-write", Access::Full => "danger-full-access" };
+            let sandbox = match access { Access::Ask => "read-only", Access::Edits => "workspace-write", Access::Full => "danger-full-access" };
             let mut v = s(&["exec", "--json", "--skip-git-repo-check", "--sandbox", sandbox]);
             v.extend(extra_flags(a, &["exec"]));
-            if let Some(id) = session { v.extend(s(&["resume", id])); }
-            v.push(prompt.to_string());
+            // /review runs Codex's own review: of the uncommitted changes, or with your instructions.
+            let t = prompt.trim();
+            let review = (t == "/review" || t.starts_with("/review ")).then(|| t["/review".len()..].trim().to_string());
+            match (session, review) {
+                (None, Some(what)) => {
+                    v.push("review".into());
+                    v.push(if what.is_empty() { "--uncommitted".into() } else { what });
+                }
+                (Some(id), review) => {
+                    v.extend(s(&["resume", id]));
+                    v.push(match review { Some(w) if w.is_empty() => "Review the uncommitted changes in this repository.".into(), Some(w) => format!("Review this: {w}"), None => prompt.to_string() });
+                }
+                (None, None) => v.push(prompt.to_string()),
+            }
+            (v, None)
+        }
+        Flavor::Grok => {
+            // Grok can't ask in a headless run: what it may do is decided up front.
+            // Full access approves everything; can edit files allows edits and writes
+            // (harmless commands still run); asks first lets it only read.
+            let mut v = vec![format!("--single={prompt}"), "--output-format".into(), "stream-json".into()];
+            match access {
+                Access::Full => v.push("--always-approve".into()),
+                Access::Edits => v.extend(s(&["--allow", "Edit", "--allow", "Write"])),
+                // Spelled out: a resumed Grok session remembers what an earlier turn allowed.
+                Access::Ask => v.extend(s(&["--deny", "Edit", "--deny", "Write"])),
+            }
+            v.extend(extra_flags(a, &["-p", "--single"]));
+            if let Some(id) = session { v.extend(s(&["--resume", id])); }
             (v, None)
         }
         Flavor::Plain => (a.headless_args.iter().map(|x| x.replace("{prompt}", prompt)).collect(), None),
@@ -607,6 +641,109 @@ pub fn parse_codex(line: &str) -> Vec<Ev> {
     out
 }
 
+/// Grok's stream-json: `system` (init), `assistant`, `thinking`, `tool_call` (started,
+/// completed) and `result` lines. Tool calls come as `function` {name, arguments as a
+/// JSON string} or as `<kind>ToolCall` {args, result}; both are mapped onto the tool names
+/// promptpad already draws (Edit with its diff, Bash, Read…).
+pub fn parse_grok(line: &str) -> Vec<Ev> {
+    let Ok(j) = serde_json::from_str::<Value>(line) else {
+        // "permission required: … a headless run cannot ask": the refused call says so itself.
+        let t = line.trim();
+        return if t.is_empty() || t.starts_with("permission required") { vec![] } else { vec![Ev::Line(t.to_string())] };
+    };
+    let mut out = vec![];
+    match (str_of(&j, "type"), str_of(&j, "subtype")) {
+        ("system", "init") => out.push(Ev::Session(str_of(&j, "session_id").into())),
+        ("thinking", _) => out.push(Ev::Thinking),
+        ("assistant", _) => {
+            let text: String = j["message"]["content"].as_array().into_iter().flatten().filter(|b| str_of(b, "type") == "text").map(|b| str_of(b, "text")).collect();
+            if !text.trim().is_empty() { out.push(Ev::Text(text)); }
+        }
+        ("tool_call", sub) => {
+            let id = str_of(&j, "call_id").to_string();
+            let (name, input, result) = grok_tool(&j["tool_call"]);
+            if sub == "started" {
+                out.push(Ev::Tool { id, label: tool_label(&name, &input), kind: Kind::of(&name), input: tool_input(&name, &input), parent: None });
+            } else if sub == "completed" {
+                if let Some(r) = result {
+                    if r["error"]["rejected"].as_bool().unwrap_or(false) {
+                        out.push(Ev::Denied { id, note: "needs more access".into() });
+                    } else if let Some(e) = r.get("error") {
+                        // A string, {message}, or a list of {content: {text}} blocks.
+                        let msg = e.as_str().map(str::to_string)
+                            .or_else(|| e.get("message").and_then(Value::as_str).map(str::to_string))
+                            .or_else(|| e.as_array().map(|a| a.iter().map(|b| str_of(&b["content"], "text")).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")).filter(|t| !t.is_empty()))
+                            .unwrap_or_else(|| e.to_string());
+                        if msg.to_lowercase().contains("permission denied") {
+                            out.push(Ev::Denied { id, note: "needs more access".into() });
+                        } else {
+                            out.push(Ev::ToolDone { id, ok: false, note: first_line(&msg, 120), output: clip(&msg, 40) });
+                        }
+                    } else {
+                        out.push(Ev::ToolDone { id, ok: true, note: String::new(), output: clip(&grok_output(&r["success"]), 40) });
+                    }
+                } else {
+                    out.push(Ev::ToolDone { id, ok: true, note: String::new(), output: String::new() });
+                }
+            }
+        }
+        ("result", _) => {
+            let err = j["is_error"].as_bool().unwrap_or(false) || str_of(&j, "subtype") != "success";
+            out.push(Ev::Done { ok: !err, note: err.then(|| first_line(str_of(&j, "result"), 160)).filter(|s| !s.is_empty()), cost: None });
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A Grok tool call as (promptpad tool name, its input, its result if it finished).
+fn grok_tool(t: &Value) -> (String, Value, Option<Value>) {
+    use serde_json::json;
+    if let Some(f) = t.get("function") {
+        let name = str_of(f, "name");
+        let a: Value = serde_json::from_str(str_of(f, "arguments")).unwrap_or(Value::Null);
+        let s = |k: &str| str_of(&a, k).to_string();
+        let path = if s("file_path").is_empty() { s("path") } else { s("file_path") };
+        let (n, input) = match name {
+            "search_replace" | "edit" | "edit_file" => ("Edit", json!({ "file_path": path, "old_string": s("old_string"), "new_string": s("new_string") })),
+            "write" | "write_file" | "create_file" => ("Write", json!({ "file_path": path, "content": s("content") })),
+            "read" | "read_file" => ("Read", json!({ "file_path": path })),
+            "glob" | "list_dir" => ("Glob", json!({ "pattern": if s("pattern").is_empty() { s("target_directory") } else { s("pattern") } })),
+            "grep" | "search" | "codebase_search" => ("Grep", json!({ "pattern": if s("pattern").is_empty() { s("query") } else { s("pattern") }, "path": s("path") })),
+            "web_search" => ("WebSearch", json!({ "query": s("query") })),
+            "web_fetch" => ("WebFetch", json!({ "url": s("url"), "prompt": s("prompt") })),
+            "TodoWrite" | "todo_write" => ("TodoWrite", a.clone()),
+            "run_terminal_cmd" | "shell" | "bash" => ("Bash", json!({ "command": s("command") })),
+            other => return (other.to_string(), a, f.get("result").cloned()),
+        };
+        return (n.to_string(), input, f.get("result").cloned());
+    }
+    // { "shellToolCall": { "args": {...}, "result": {...} } } and its kin.
+    let Some((key, body)) = t.as_object().and_then(|o| o.iter().find(|(k, _)| k.ends_with("ToolCall"))) else { return ("tool".into(), Value::Null, None) };
+    let a = &body["args"];
+    let path = if str_of(a, "path").is_empty() { str_of(a, "file_path") } else { str_of(a, "path") };
+    let (n, input) = match key.as_str() {
+        "shellToolCall" => ("Bash".to_string(), json!({ "command": str_of(a, "command"), "description": str_of(a, "description") })),
+        "readToolCall" => ("Read".to_string(), json!({ "file_path": path })),
+        "editToolCall" => ("Edit".to_string(), json!({ "file_path": path, "old_string": str_of(a, "old_string"), "new_string": str_of(a, "new_string") })),
+        "writeToolCall" => ("Write".to_string(), json!({ "file_path": path, "content": str_of(a, "content") })),
+        k => (k.trim_end_matches("ToolCall").to_string(), a.clone()),
+    };
+    (n, input, body.get("result").cloned())
+}
+
+/// What a finished Grok tool call gave back, as text.
+fn grok_output(s: &Value) -> String {
+    let out = [str_of(s, "stdout"), str_of(s, "stderr")].iter().filter(|x| !x.trim().is_empty()).copied().collect::<Vec<_>>().join("\n");
+    if !out.is_empty() { return out; }
+    if !str_of(s, "content").is_empty() { return str_of(s, "content").into(); }
+    for k in ["EditsApplied", "Content"] {
+        let x = &s[k];
+        for f in ["tool_output_for_prompt_concise", "content"] { if !str_of(x, f).is_empty() { return str_of(x, f).into(); } }
+    }
+    String::new()
+}
+
 // ---- saved conversations -----------------------------------------------------------
 
 /// Where Claude Code saved a conversation: `<claude home>/projects/<folder>/<id>.jsonl`.
@@ -714,7 +851,6 @@ fn control_response(stdin: &Arc<Mutex<Option<ChildStdin>>>, request_id: &str, re
 }
 
 /// What Claude sees when promptpad refuses on the user's behalf.
-pub const READ_ONLY_REFUSAL: &str = "Blocked by promptpad: this chat is read only. Don't retry; say what you would have done.";
 
 impl Run {
     pub fn start(a: &Agent, prompt: &str, access: Access, session: Option<&str>, cwd: &Path) -> io::Result<Run> {
@@ -753,6 +889,7 @@ impl Run {
                     let evs = match fl {
                         Flavor::Claude => parse_claude(&line),
                         Flavor::Codex => parse_codex(&line),
+                        Flavor::Grok => parse_grok(&line),
                         Flavor::Plain => vec![Ev::Line(line)],
                     };
                     for e in evs {
@@ -761,11 +898,6 @@ impl Run {
                             Ev::Ask(a) if access == Access::Full && !a.is_question() => {
                                 control_response(&input, &a.request_id, serde_json::json!({ "behavior": "allow", "updatedInput": a.input }));
                                 continue;
-                            }
-                            // Read only: refuse at once, without asking. Questions still go to the user.
-                            Ev::Ask(a) if access == Access::ReadOnly && !a.is_question() => {
-                                control_response(&input, &a.request_id, serde_json::json!({ "behavior": "deny", "message": READ_ONLY_REFUSAL }));
-                                Ev::Denied { id: a.tool_use_id, note: "read only".into() }
                             }
                             e => e,
                         };
@@ -1042,7 +1174,13 @@ mod tests {
         assert!(!edits.iter().any(|x| x == "--dangerously-skip-permissions"), "only with full access");
 
         let x = create("codex", "x", NewAgent::default());
-        let (a, stdin) = build_args(&x, "go", Access::ReadOnly, None);
+        let (rv, _) = build_args(&x, "/review", Access::Edits, None);
+        assert!(rv.ends_with(&["review".to_string(), "--uncommitted".to_string()]), "{rv:?}");
+        let (rv, _) = build_args(&x, "/review the auth code", Access::Edits, None);
+        assert!(rv.ends_with(&["review".to_string(), "the auth code".to_string()]), "{rv:?}");
+        let (rv, _) = build_args(&x, "/review", Access::Edits, Some("t-9"));
+        assert!(rv.ends_with(&["resume".to_string(), "t-9".to_string(), "Review the uncommitted changes in this repository.".to_string()]), "{rv:?}");
+        let (a, stdin) = build_args(&x, "go", Access::Ask, None);
         assert_eq!(a, vec!["exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "go"]);
         assert!(stdin.is_none());
         let (a, _) = build_args(&x, "go", Access::Full, Some("t-1"));
@@ -1167,6 +1305,44 @@ mod tests {
         assert!(dir.join("a.txt").exists() && dir.join(".claude/b.txt").exists(), "the command ran");
     }
 
+    /// Real Grok, through promptpad's runner: edits land with "can edit files", the
+    /// conversation resumes, and "asks first" only reads. Needs Grok logged in.
+    #[test]
+    #[ignore]
+    fn real_grok_access_modes() {
+        let dir = std::env::temp_dir().join("pp-real-grok");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "secret: plum\n").unwrap();
+        let a = create("grok", "grok", NewAgent::default());
+        let run_it = |prompt: &str, access: Access, session: Option<&str>| {
+            let run = Run::start(&a, prompt, access, session, &dir).expect("grok starts");
+            let (mut evs, t) = (vec![], std::time::Instant::now());
+            loop {
+                match run.rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(Ev::Eof) => break,
+                    Ok(Ev::Thinking) => {}
+                    Ok(e) => { println!("{e:?}"); evs.push(e); }
+                    Err(_) if t.elapsed() > Duration::from_secs(240) => panic!("timed out"),
+                    Err(_) => {}
+                }
+            }
+            evs
+        };
+        let evs = run_it("In note.txt change plum to pear, and create done.txt containing hi. Use your tools; reply with one short sentence.", Access::Edits, None);
+        let sid = evs.iter().find_map(|e| if let Ev::Session(s) = e { Some(s.clone()) } else { None }).expect("a session id");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Tool { kind: Kind::Edit, .. })), "the edit shows as an edit");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Done { ok: true, .. })));
+        assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap().trim(), "secret: pear");
+        assert!(dir.join("done.txt").exists());
+        let evs = run_it("What word did note.txt hold before you changed it? Reply with just the word.", Access::Ask, Some(&sid));
+        let said: String = evs.iter().filter_map(|e| if let Ev::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+        assert!(said.to_lowercase().contains("plum"), "resumed the same conversation: {said:?}");
+        let evs = run_it("Create blocked.txt containing hi with your write tool. If it is refused, say so in one sentence.", Access::Ask, Some(&sid));
+        assert!(!dir.join("blocked.txt").exists(), "asks first: nothing is written");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Denied { .. })), "the refused write shows as blocked");
+    }
+
     #[test]
     #[ignore]
     fn real_claude_catalog() {
@@ -1208,20 +1384,67 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("done.txt")).unwrap_or_default().trim(), "marmalade", "edits allowed");
 
         // A follow-up continues the same conversation.
-        let evs = collect("What word did you write? Reply with just the word.", Some(&sid), Access::ReadOnly);
+        let evs = collect("What word did you write? Reply with just the word.", Some(&sid), Access::Ask);
         let reply: String = evs.iter().filter_map(|e| if let Ev::Text(t) = e { Some(t.as_str()) } else { None }).collect();
         assert!(reply.to_lowercase().contains("marmalade"), "remembers: {reply}");
 
         // Read-only blocks edits and says so.
-        let evs = collect("Create blocked.txt containing hi. If you can't, say so briefly.", Some(&sid), Access::ReadOnly);
+        let evs = collect("Create blocked.txt containing hi. If you can't, say so briefly.", Some(&sid), Access::Ask);
         assert!(evs.iter().any(|e| matches!(e, Ev::Denied { .. })), "edit blocked in read-only");
         assert!(!dir.join("blocked.txt").exists());
     }
 
     #[test]
+    fn grok_stream_json() {
+        let init = r#"{"type":"system","subtype":"init","cwd":"C:\\x","session_id":"570d51d8-4c37","model":"grok-4.7","permissionMode":"default"}"#;
+        assert_eq!(parse_grok(init), vec![Ev::Session("570d51d8-4c37".into())]);
+        let said = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"plum"}]},"session_id":"s"}"#;
+        assert_eq!(parse_grok(said), vec![Ev::Text("plum".into())]);
+        let edit = r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"function":{"name":"search_replace","arguments":"{\"file_path\":\"C:\\\\p\\\\note.txt\",\"old_string\":\"plum\",\"new_string\":\"pear\"}"}}}"#;
+        match &parse_grok(edit)[..] {
+            [Ev::Tool { id, label, kind, input, .. }] => {
+                assert!(id == "c1" && label.starts_with("Edit ") && label.ends_with("note.txt") && *kind == Kind::Edit, "{label}");
+                assert!(input.contains("- plum") && input.contains("+ pear"), "a real diff: {input}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let refused = r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"function":{"name":"search_replace","arguments":"{}","result":{"error":{"rejected":true}}}}}"#;
+        assert_eq!(parse_grok(refused), vec![Ev::Denied { id: "c1".into(), note: "needs more access".into() }]);
+        let shell = r#"{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"shellToolCall":{"args":{"command":"echo shell-ok","description":"x"}}}}"#;
+        assert!(matches!(&parse_grok(shell)[..], [Ev::Tool { label, kind: Kind::Shell, .. }] if label == "$ echo shell-ok"));
+        let ran = r#"{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"shellToolCall":{"args":{"command":"echo shell-ok"},"result":{"success":{"command":"echo shell-ok","stdout":"shell-ok\n"}}}}}"#;
+        assert_eq!(parse_grok(ran), vec![Ev::ToolDone { id: "c2".into(), ok: true, note: String::new(), output: "shell-ok".into() }]);
+        let done = r#"{"type":"result","subtype":"success","is_error":false,"result":"plum","session_id":"s"}"#;
+        assert_eq!(parse_grok(done), vec![Ev::Done { ok: true, note: None, cost: None }]);
+        assert!(parse_grok("permission required: Edit `x` was not run, as a headless run cannot ask for approval").is_empty());
+        let denied = r#"{"type":"tool_call","subtype":"completed","call_id":"c3","tool_call":{"function":{"name":"write","arguments":"{}","result":{"error":[{"content":{"text":"Write permission denied: C:\\p\\blocked.txt"}}]}}}}"#;
+        assert_eq!(parse_grok(denied), vec![Ev::Denied { id: "c3".into(), note: "needs more access".into() }]);
+        let failed = r#"{"type":"tool_call","subtype":"completed","call_id":"c4","tool_call":{"function":{"name":"read","arguments":"{}","result":{"error":[{"content":{"text":"No such file"}}]}}}}"#;
+        assert!(matches!(&parse_grok(failed)[..], [Ev::ToolDone { ok: false, note, .. }] if note == "No such file"));
+    }
+
+    #[test]
+    fn grok_access_flags() {
+        let g = crate::agents::create("grok", "grok", crate::agents::NewAgent::default());
+        let (full, stdin) = build_args(&g, "-- hi", Access::Full, None);
+        assert_eq!(full[0], "--single=-- hi", "the prompt can't be mistaken for a flag");
+        assert!(full.contains(&"--always-approve".to_string()) && stdin.is_none());
+        let (edits, _) = build_args(&g, "hi", Access::Edits, Some("s-1"));
+        assert!(edits.windows(2).any(|w| w == ["--allow", "Edit"]) && edits.windows(2).any(|w| w == ["--allow", "Write"]));
+        assert!(edits.ends_with(&["--resume".to_string(), "s-1".to_string()]));
+        let (ask, _) = build_args(&g, "hi", Access::Ask, None);
+        assert!(!ask.iter().any(|x| x == "--always-approve" || x == "--allow"), "asks first: Grok only reads");
+        assert!(ask.windows(2).any(|w| w == ["--deny", "Edit"]) && ask.windows(2).any(|w| w == ["--deny", "Write"]), "even in a session that allowed edits before");
+        assert_eq!(takeover_args(&g, "s-1"), Some(vec!["--resume".into(), "s-1".into()]));
+    }
+
+    #[test]
     fn access_round_trip() {
-        for a in [Access::ReadOnly, Access::Edits, Access::Full] { assert_eq!(Access::parse(a.as_str()), a); }
+        for a in [Access::Ask, Access::Edits, Access::Full] { assert_eq!(Access::parse(a.as_str()), a); }
         assert_eq!(Access::parse("nonsense"), Access::Edits);
-        assert_eq!(Access::Full.next(), Access::ReadOnly);
+        assert_eq!(Access::Full.next(), Access::Edits);
+        assert_eq!(Access::Edits.next(), Access::Ask);
+        assert_eq!(Access::Ask.next(), Access::Full);
+        assert_eq!(Access::parse("read-only"), Access::Ask, "the old saved name still loads");
     }
 }

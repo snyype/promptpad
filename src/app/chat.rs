@@ -871,6 +871,7 @@ impl Chat {
     }
 
     fn render(&mut self) -> Screen {
+        let _edge = EdgeGuard::new(self.access.edge());
         let (w, h) = term::size();
         let ww = w.saturating_sub(1);
         if let Some(sc) = self.render_view(ww, h) { return sc; }
@@ -892,7 +893,7 @@ impl Chat {
         } else {
             green("● ready")
         };
-        let acc = if self.access == Access::Full { red(self.access.label()) } else { gray(self.access.label()) };
+        let acc = (match self.access { Access::Full => red, Access::Edits => magenta, Access::Ask => cyan })(self.access.label());
         let title = format!("{}{}", cyan(&self.agent.label), gray(&format!("  in {}", self.place)));
         let has_subs = self.entries.iter().any(|e| matches!(e, Entry::Tool(t) if t.kind == Kind::Agent));
         // The panel needs room; a narrow window gets a count in the header instead.
@@ -987,7 +988,7 @@ impl Chat {
 
         let label = if self.scroll_up > 0 { yellow(&format!(" ↓ {} more lines below (wheel, PgDn or End) ", self.scroll_up)) } else { String::new() };
         let tip = if self.running() { "Ctrl+S queues a message for when it's done " } else { "Enter adds a line, Ctrl+S sends " };
-        rows.push(join_lr(&format!("{}{label}", gray("── message ")), &gray(tip), ww, '─'));
+        rows.push(join_lr(&format!("{}{label}", edge("── message ")), &gray(tip), ww, '─'));
 
         let v = self.ed.view(ww.saturating_sub(3).max(10), eh);
         let top = rows.len();
@@ -999,7 +1000,7 @@ impl Chat {
             }
         }
         if self.ed.is_empty() && self.ed.lines.len() == 1 {
-            let ph = if self.blocked && !self.running() { "Ctrl+O gives more access; Ctrl+S on an empty box then retries." }
+            let ph = if self.blocked && !self.running() { "Shift+Tab gives more access; Ctrl+S on an empty box then retries." }
                 else if session::keeps_session(&self.agent) || self.sent == 0 { "Write a follow-up. It continues the same conversation." }
                 else { "Write another prompt. This agent doesn't remember earlier messages." };
             rows[top] = format!("{}{}", cyan("› "), gray(ph));
@@ -1018,13 +1019,13 @@ impl Chat {
         } else if self.sel.is_some() {
             vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("click", "open / close"), ("drag", "copy"), ("Esc", "back to typing")]
         } else if self.panel && self.subagents().iter().any(|t| matches!(t.state, ToolState::Running)) && self.running() {
-            vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), (("wheel / PgUp", "scroll")), ("^O", "access")]
+            vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), (("wheel / PgUp", "scroll")), ("⇧Tab", "access")]
         } else if shells > 0 {
             vec![("F3", "watch shell"), ("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^S", "queue")]
         } else if self.running() {
-            vec![("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^O", "access"), ("^S", "queue")]
+            vec![("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("⇧Tab", "access"), ("^S", "queue")]
         } else {
-            let mut v = vec![("^S", "send"), ("/", "commands"), ("F4", "tasks"), ("^↑", "tool calls"), ("^O", "access"), (("wheel / PgUp", "scroll"))];
+            let mut v = vec![("^S", "send"), ("/", "commands"), ("⇧Tab", "access"), ("F4", "tasks"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll"))];
             if can_take { v.push(("^T", "open in the agent")); }
             v.push(("Esc", "back to promptpad"));
             v
@@ -1034,6 +1035,14 @@ impl Chat {
         let cursor = if self.tk.focus { None } else { Some((2 + v.cx, top + v.cy)) };
         Screen { rows, cursor }
     }
+}
+
+/// Codex and Grok can't stop to ask when promptpad runs them, so for them "asks first" means
+/// they only read: anything that needs your OK is refused.
+fn ask_note(a: &crate::store::Agent, access: Access) -> &'static str {
+    if access == Access::Ask && session::flavor(a) != session::Flavor::Claude && session::flavor(a) != session::Flavor::Plain {
+        " This agent can't stop to ask inside promptpad, so it only reads; edits and commands are refused."
+    } else { "" }
 }
 
 // ---- Claude asking: approvals and questions ------------------------------------------
@@ -1463,7 +1472,7 @@ fn selected_text(rows: &[String], copy: &[CopyAs], a: (usize, usize), b: (usize,
 
 /// Show the selection in reverse video. Selected rows lose their colors while
 /// highlighted, which keeps the columns exact.
-fn highlight(rows: &mut [String], a: (usize, usize), b: (usize, usize)) {
+pub(super) fn highlight(rows: &mut [String], a: (usize, usize), b: (usize, usize)) {
     let (s, e) = ordered(a, b);
     for r in s.1..=e.1.min(rows.len().saturating_sub(1)) {
         let (from, to) = span(r, s, e);
@@ -1500,6 +1509,7 @@ impl App {
     fn chat_command(&mut self, c: &mut Chat, name: &str, args: &str) -> io::Result<bool> {
         match name {
             "exit" => return Ok(true),
+            "mcp" => { self.open_mcp()?; }
             "threads" => {
                 if c.running() { c.say("Still working. Esc stops it first.", true); return Ok(false); }
                 let of = match c.rec.as_ref() {
@@ -1526,14 +1536,14 @@ impl App {
             "access" => {
                 c.access = match args.to_lowercase().as_str() {
                     "" => c.access.next(),
-                    a if a.starts_with("read") => Access::ReadOnly,
+                    a if a.starts_with("ask") || a.starts_with("read") => Access::Ask,
                     a if a.starts_with("full") => Access::Full,
                     a if a.starts_with("edit") => Access::Edits,
-                    other => { c.say(format!("\"{other}\" isn't an access level. Try /access read, /access edits or /access full."), true); return Ok(false); }
+                    other => { c.say(format!("\"{other}\" isn't an access level. Try /access ask, /access edits or /access full."), true); return Ok(false); }
                 };
                 self.cfg.access = c.access.as_str().into();
                 store::save_config(&self.cfg);
-                c.say(format!("Access: {} ({}).", c.access.label(), c.access.blurb()), c.access == Access::Full);
+                c.say(format!("Access: {} ({}).{}", c.access.label(), c.access.blurb(), ask_note(&c.agent, c.access)), c.access == Access::Full);
             }
             "tasks" => {
                 if args.trim().is_empty() {
@@ -1768,12 +1778,19 @@ impl App {
                             if c.running() { c.enqueue(text, to_send); } else { c.send(to_send); }
                         }
                     }
+                    K::BackTab if !c.tk.focus => {
+                        c.access = c.access.next();
+                        self.cfg.access = c.access.as_str().into();
+                        store::save_config(&self.cfg);
+                        let when = if c.running() { "from your next message" } else { "for your next message" };
+                        c.say(format!("Access: {} ({}), {when}.{}", c.access.label(), c.access.blurb(), ask_note(&c.agent, c.access)), c.access == Access::Full);
+                    }
                     K::Char('o') if k.ctrl => {
                         c.access = c.access.next();
                         self.cfg.access = c.access.as_str().into();
                         store::save_config(&self.cfg);
                         let when = if c.running() { "from your next message" } else { "for your next message" };
-                        c.say(format!("Access: {} ({}), {when}.", c.access.label(), c.access.blurb()), c.access == Access::Full);
+                        c.say(format!("Access: {} ({}), {when}.{}", c.access.label(), c.access.blurb(), ask_note(&c.agent, c.access)), c.access == Access::Full);
                     }
                     K::Char('t') if k.ctrl && !c.running() => {
                         let Some(id) = c.session.clone() else { c.say("There's no conversation to open yet.", true); continue };

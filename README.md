@@ -2,7 +2,7 @@
 
 **Enter adds a line. Ctrl+S sends.**
 
-promptpad is a terminal prompt editor for Claude Code, Codex, Gemini CLI and other CLI agents. You write the whole prompt with lists, promptlates and undo, check exactly what the agent will receive, then send it into the right project. The agent can run right inside promptpad: its replies and tool calls stream in, and you write follow-ups in the same editor. It's a single Rust binary with nothing else to install.
+promptpad is a terminal prompt editor for Claude Code, Codex, Grok, Gemini CLI and other CLI agents. You write the whole prompt with lists, promptlates and undo, check exactly what the agent will receive, then send it into the right project. The agent can run right inside promptpad: its replies and tool calls stream in, and you write follow-ups in the same editor. It's a single Rust binary with nothing else to install.
 
 Website: **https://snyype.github.io/promptpad** · [Changelog](https://snyype.github.io/promptpad/changelog.html)
 
@@ -46,14 +46,15 @@ promptpad changelog
 | Enter | new line (list items continue automatically) |
 | Ctrl+S | review and send |
 | Ctrl+B / Ctrl+L / Ctrl+X | bullet / numbered / checkbox on and off |
-| Tab / Shift+Tab | nest / un-nest a list item |
+| Tab / Backspace after the marker | nest / un-nest a list item |
+| Shift+Tab | access mode: full access, can edit files, asks first |
 | Alt+↑ / Alt+↓ | move a line |
 | Ctrl+Z / Ctrl+Y | undo / redo |
 | Ctrl+Shift+Backspace | clear everything (undo with Ctrl+Z); also Ctrl+Shift+Delete or Ctrl+N |
 | Ctrl+P | projects, with Stacks, Threads and Skills tabs (Tab switches) |
 | Ctrl+T / Ctrl+G / Ctrl+R | promptlates / agents / sessions |
 | `/` | commands: promptpad's own and the agent's |
-| Ctrl+O | settings: agent, mode, access, promptlate, project |
+| Ctrl+O | settings: agent, mode, access, promptlate, project; Tab shows the agent's MCP servers |
 | F1 | all keys |
 | Ctrl+Q | quit (the draft is saved) |
 
@@ -63,9 +64,9 @@ Every command also works with the short name `pp`.
 
 In the default mode, **inside promptpad**, the agent runs in the background and promptpad shows its replies as they arrive, with each tool call on one line and an icon for what it does. Ctrl+↑ picks a tool call and Enter opens it, to see the command, the edit as a diff, or what came back. Subagents show under the call that started them, and in a wide window a panel on the right lists the ones running and what each is doing (F2 hides it). Follow-ups go in the editor at the bottom: Enter adds a line, Ctrl+S sends, and the conversation continues. Esc stops the agent; Ctrl+T opens the same conversation in the agent's own interface.
 
-Each project keeps a **task list**. In a chat, F4 (or a click on "☑ 2/5 tasks done" in the header) opens it on the right. Add tasks with `a` or `/tasks [ ] Add a login page` (several lines add several). Click a task and "Now let's work on this task: …" goes into the message box, with a note asking Claude to end its reply with `[✓] Add a login page` when it's finished. promptpad ticks the task off when that line arrives. Space ticks one by hand; `e` edits, `d` removes, `c` clears finished ones. Tasks are kept in `~/.promptpad/tasks.json`.
+Each project keeps a **task list**. In a chat, F4 (or a click on "2/5 tasks done" in the header) opens it on the right. Add tasks with `a` or `/tasks [ ] Add a login page` (several lines add several). Click a task and "Now let's work on this task: …" goes into the message box, with a note asking Claude to end its reply with `[✓] Add a login page` when it's finished. promptpad ticks the task off when that line arrives. Space ticks one by hand; `e` edits, `d` removes, `c` clears finished ones. Tasks are kept in `~/.promptpad/tasks.json`.
 
-What the agent may do is set per send: **read only**, **can edit files** (default) or **full access**. Change it in settings (Ctrl+O), with `a` on the send screen, or with Ctrl+O during a chat. If something gets blocked, raise the access and press Ctrl+S on an empty box to retry.
+What the agent may do is set per send: **full access** (default), **can edit files**, or **asks first**, where the agent asks you before each edit or command. Shift+Tab switches between them, in the editor and in a chat, and the borders turn red, magenta or cyan to match. Codex and Grok can't stop to ask inside promptpad, so for them "asks first" means they only read. You can also change it in settings (Ctrl+O) or with `a` on the send screen. If something gets blocked, raise the access and press Ctrl+S on an empty box to retry.
 
 When Claude needs your approval for a command or an edit, or a skill asks you to choose, the message box turns into a picker: ↑/↓ and Enter, Space to tick several, or type your own answer. Read only refuses without asking; questions always reach you.
 

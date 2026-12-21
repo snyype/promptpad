@@ -2,6 +2,24 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [2.0.0] - 2026-12-22
+
+### Changed
+- Shift+Tab now switches what the agent may do, in the editor and in a chat: full access, can edit files, or asks first. It used to un-nest a list item; Backspace right after the list marker still does that.
+- "Read only" is now "asks first": Claude asks you before each edit or command instead of having them refused. Codex and Grok can't stop to ask inside promptpad, so for them it still means they only read. Your saved choice carries over.
+- The editor and chat borders show the access mode: red for full access, magenta for can edit files, cyan for asks first. The mode is also named at the bottom left.
+
+### Added
+- Grok support. promptpad finds the Grok CLI in ~/.grok/bin even when it isn't on PATH, adds it to your agents once, and runs it inside promptpad with its replies, tool calls and file diffs, follow-ups in the same conversation, and the three access modes. Grok's skills show up as slash commands.
+- /mcp, and an MCP servers tab in Settings (Tab switches to it): the current agent's MCP servers and whether they connect, as the agent itself reports them. r checks again.
+- The editor header is clickable: click the agent to open Agents, the promptlate to open Promptlates, and the project or stack to open Projects.
+- The header shows how many threads the project, stack or folder you're in has, before the task count. Click it to see those threads and reopen one.
+- In the editor you can click to move the cursor, drag to copy text, and scroll with the mouse wheel.
+
+### Fixed
+- Codex's slash commands now show up in the editor and chat. promptpad lists the skills from your Codex plugins (such as /visualize), from ~/.codex/skills and from the project's .codex/skills and .agents/skills, alongside your ~/.codex/prompts. Picking a skill asks Codex to use it.
+- /review with Codex runs Codex's own code review of your uncommitted changes. Add what to check after it (/review the login code) for a custom review. /init asks Codex to write an AGENTS.md for the repository.
+
 ## [1.10.2] - 2026-12-22
 
 ### Fixed
