@@ -18,6 +18,7 @@ mod more;
 mod slash;
 mod md;
 mod table;
+mod taskpane;
 use more::Nav;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -424,6 +425,10 @@ impl App {
             }
             None => gray(&format!("folder {}", short_path(&cwd(), 36))),
         };
+        // This project's tasks: worked through in the chat (F4 there).
+        let key = crate::tasks::key(self.project.as_deref(), &self.work_dir(self.project.as_deref()));
+        let (d, n) = crate::tasks::count(&crate::tasks::load(&key));
+        let right = if n > 0 { format!("{}   {right}", if d == n { green(&format!("☑ {d}/{n} tasks done")) } else { cyan(&format!("☑ {d}/{n} tasks done")) }) } else { right };
         const HINTS: Hints = &[("^S", "send"), ("/", "commands"), ("^P", "project"), ("^T", "promptlates"), ("^G", "agents"), ("^R", "sessions"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
         let mut sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S. Type / for commands.", vec![]);
         // The command list: for the / menu, the highlighting and the cards.
@@ -1461,6 +1466,11 @@ MODES (Ctrl+O, or m on the send screen)
   in settings, with a on the send screen, or Ctrl+O during a chat.
   In a chat: Ctrl+↑ picks a tool call, Enter opens it. Subagents and what
   they are doing show on the right in wide windows; F2 hides or shows them.
+  Tasks: each project keeps a task list. F4 (or the “☑ 2/5 tasks done” in
+  the header) opens it on the right; /tasks [ ] Add a login page adds one.
+  Click a task to put “now let's work on this task” in the message box.
+  Claude ticks it off by writing “[✓] Add a login page” in a reply; space
+  ticks the highlighted one by hand. a adds, e edits, d removes.
   When Claude needs approval or asks you something (a skill offering
   choices), the message box turns into a picker: ↑/↓ and Enter. Read only
   refuses on its own; questions always reach you.

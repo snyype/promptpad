@@ -42,6 +42,7 @@ impl Cmd {
 pub(super) const MAIN: &[(&str, &str)] = &[
     ("sessions", "past sessions and their prompts"),
     ("resume", "reopen a chat you had inside promptpad"),
+    ("tasks", "this project's tasks (F4); /tasks [ ] Add a login page adds one"),
     ("subagents", "pick a subagent for the agent to use"),
     ("projects", "projects, stacks and skills"),
     ("promptlates", "pick, write or edit promptlates"),

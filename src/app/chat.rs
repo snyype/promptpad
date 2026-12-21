@@ -5,6 +5,7 @@
 use super::*;
 use crate::session::{self, Access, Ev, Kind, Run};
 use std::collections::HashSet;
+use super::taskpane::{Act, TaskPane};
 
 enum ToolState { Running, Ok(String), Failed(String), Denied, /** The agent ended or was stopped first. */ Stopped }
 
@@ -112,6 +113,8 @@ struct Chat {
     pick: Pick,
     /// The subagents panel on the right (F2 hides it).
     panel: bool,
+    /// This project's tasks, on the right while open (F4).
+    tk: TaskPane,
     /// This chat as `promptpad --resume` lists it. Saved once the agent names the
     /// conversation; None keeps it off the list.
     rec: Option<store::ChatRecord>,
@@ -361,6 +364,67 @@ impl Chat {
         true
     }
 
+    /// Tasks ticked off in finished replies ("[✓] Add a login page") or in the
+    /// user's own messages.
+    fn check_tasks(&mut self) {
+        let mut texts = vec![];
+        let mut i = self.tk.scanned;
+        while i < self.entries.len() {
+            match &self.entries[i] {
+                Entry::Reply { live: true, .. } => break,
+                Entry::Reply { text, .. } => texts.push(text.clone()),
+                // Not the task request itself: it quotes the line to write when done.
+                Entry::You(text) if !text.contains(crate::tasks::ASK_TAIL) => texts.push(text.clone()),
+                _ => {}
+            }
+            i += 1;
+        }
+        self.tk.scanned = i;
+        let mut done = vec![];
+        for t in texts { done.extend(self.tk.tick(&t)); }
+        if done.is_empty() { return; }
+        let (d, n) = self.tk.count();
+        let at_end = !matches!(self.entries.last(), Some(Entry::Reply { live: true, .. }));
+        for name in &done {
+            if at_end { self.entries.push(Entry::Note(format!("☑ task done: {name}  ({d}/{n})"))); }
+        }
+        self.tk.scanned = self.tk.scanned.max(if at_end { self.entries.len() } else { 0 });
+        self.say(format!("Task done: {} ({d}/{n} done).", done.join(", ")), false);
+    }
+
+    /// What a key or click in the tasks panel asks of the chat.
+    fn task_act(&mut self, a: Act) {
+        match a {
+            Act::Say(m) => self.say(m, false),
+            Act::Ask(text) => {
+                let had = self.ed.text();
+                self.ed.set_text(&if had.trim().is_empty() { text } else { format!("{}\n\n{text}", had.trim_end()) });
+                self.ed.cursor_to_start();
+                self.ed.end();
+                let how = if self.running() { "Ctrl+S queues it for Claude." } else { "Ctrl+S sends it to Claude." };
+                self.say(format!("Task is in the message box. {how}"), false);
+            }
+            Act::Unfocus => self.say("Back to typing. F4 or a click goes back to the tasks.", false),
+            Act::Close | Act::None => {}
+        }
+    }
+
+    /// A left click at (column, row): the header's task count opens the tasks,
+    /// the tasks panel takes its own clicks, the rest is the transcript.
+    fn click_at(&mut self, x: usize, row: usize) {
+        let (a, b) = self.tk.chip;
+        if row == 0 && b > a && x >= a && x < b { self.tk.toggle(); return; }
+        if let (true, Some((px, top, bottom))) = (self.tk.open, self.tk.area) {
+            if x >= px && row >= top && row < bottom {
+                let act = self.tk.click(x - px, row - top);
+                self.task_act(act);
+                return;
+            }
+        }
+        self.tk.focus = false;
+        self.click(row);
+    }
+
     /// A click on the transcript: open or close the tool call or group on that row.
     fn click(&mut self, row: usize) -> bool {
         // The header's "1 shell running": watch it.
@@ -503,6 +567,7 @@ impl Chat {
         let mut evs = vec![];
         while let Ok(e) = run.rx.try_recv() { evs.push(e); }
         for e in evs { self.apply(e); }
+        self.check_tasks();
         // Messages that couldn't go yet: try again while Claude still listens.
         if let Some(run) = self.run.as_ref() {
             for q in self.queue.iter_mut().filter(|q| !q.delivered) { q.delivered = run.say(&q.sent); }
@@ -517,6 +582,7 @@ impl Chat {
         self.run = None;
         self.close_live();
         self.settle();
+        self.check_tasks();
         if !self.got_done {
             if code != 0 {
                 let tail: Vec<String> = self.stderr.iter().rev().take(6).rev().cloned().collect();
@@ -807,13 +873,27 @@ impl Chat {
         let title = format!("{}{}", cyan(&self.agent.label), gray(&format!("  in {}", self.place)));
         let has_subs = self.entries.iter().any(|e| matches!(e, Entry::Tool(t) if t.kind == Kind::Agent));
         // The panel needs room; a narrow window gets a count in the header instead.
-        let side = self.panel && has_subs && ww >= 96;
-        let pw = if side { (ww * 30 / 100).clamp(30, 44) } else { 0 };
-        let tw = if side { ww - pw - 3 } else { ww };
+        // The tasks panel takes the right side while open: beside the
+        // transcript, or in its place in a narrow window.
+        let tside = self.tk.open;
+        let side = !tside && self.panel && has_subs && ww >= 96;
+        let pw = if tside { if ww >= 80 { (ww * 36 / 100).clamp(34, 56) } else { ww } } else if side { (ww * 30 / 100).clamp(30, 44) } else { 0 };
+        let tw = if pw == ww { ww } else if pw > 0 { ww - pw - 3 } else { ww };
         let running = self.subagents().iter().filter(|t| matches!(t.state, ToolState::Running)).count();
         let subs_note = if !side && running > 0 { magenta(&format!("◆ {running} subagent{} running   ", if running == 1 { "" } else { "s" })) } else { String::new() };
         let shells_note = if shells > 0 { cyan(&format!("❯ {shells} shell{} running (click) ", if shells == 1 { "" } else { "s" })) } else { String::new() };
-        let mut rows = vec![header(&title, &format!("{shells_note}{subs_note}{acc}   {state}"), ww), rule(ww)];
+        let (td, tn) = self.tk.count();
+        let tasks_note = if tn > 0 || tside {
+            let s = format!("☑ {}   ", self.tk.summary());
+            if tn > 0 && td == tn { green(&s) } else { cyan(&s) }
+        } else { String::new() };
+        let right = format!("{tasks_note}{shells_note}{subs_note}{acc}   {state}");
+        // Where the task count is drawn, for clicks: the right side ends at the last column.
+        let at = ww.saturating_sub(vlen(&right));
+        // A narrow header drops its right side (" promptpad " and a space come before the title).
+        let fits = 12 + vlen(&title) + vlen(&right) + 1 <= ww;
+        self.tk.chip = if tasks_note.is_empty() || !fits { (0, 0) } else { (at, at + vlen(&tasks_note)) };
+        let mut rows = vec![header(&title, &right, ww), rule(ww)];
 
         // While Claude waits for an answer, its request takes the message box's place.
         let (ask_lines, ask_cur) = self.ask_rows(ww);
@@ -838,13 +918,20 @@ impl Chat {
         // Transcript line i is drawn on screen row 2 + i - start.
         self.hits = hits.into_iter().filter(|h| h.0 >= start && h.0 < end).map(|(l, t)| (2 + l - start, t)).collect();
         while rows.len() < 2 + room { rows.push(String::new()); }
-        if side {
+        self.tk.area = None;
+        if pw > 0 {
             // Beside the transcript only: the message box below keeps the full width.
-            let panel = self.subagent_panel(pw, room);
-            for (i, r) in rows.iter_mut().skip(2).take(room).enumerate() {
-                let right = panel.get(i).map(String::as_str).unwrap_or("");
-                *r = format!("{}{}{right}", fit(r, tw), gray(" │ "));
+            let panel = if tside { self.tk.render(pw, room, &self.place) } else { self.subagent_panel(pw, room) };
+            if pw == ww {
+                for (i, r) in rows.iter_mut().skip(2).take(room).enumerate() { *r = panel.get(i).cloned().unwrap_or_default(); }
+                self.hits.clear();
+            } else {
+                for (i, r) in rows.iter_mut().skip(2).take(room).enumerate() {
+                    let right = panel.get(i).map(String::as_str).unwrap_or("");
+                    *r = format!("{}{}{right}", fit(r, tw), gray(" │ "));
+                }
             }
+            if tside { self.tk.area = Some((if pw == ww { 0 } else { tw + 3 }, 2, 2 + room)); }
         }
 
         if asking {
@@ -892,7 +979,10 @@ impl Chat {
 
         let st = self.status.as_ref().filter(|s| s.2.elapsed() < Duration::from_secs(5)).map(|s| (s.0.clone(), s.1));
         let can_take = self.session.is_some() && session::takeover_args(&self.agent, "").is_some();
-        let hints: Vec<(&str, &str)> = if self.sel.is_some() {
+        let hints: Vec<(&str, &str)> = if self.tk.focus {
+            if self.tk.typing() { vec![("Enter", "add the task"), ("Esc", "stop adding")] }
+            else { vec![("click / ↵", "work on the task"), ("space", "done"), ("a", "add"), ("Tab", "back to typing"), ("F4 / Esc", "close tasks")] }
+        } else if self.sel.is_some() {
             vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("click", "open / close"), ("drag", "copy"), ("Esc", "back to typing")]
         } else if self.panel && self.subagents().iter().any(|t| matches!(t.state, ToolState::Running)) && self.running() {
             vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), (("wheel / PgUp", "scroll")), ("^O", "access")]
@@ -901,14 +991,15 @@ impl Chat {
         } else if self.running() {
             vec![("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^O", "access"), ("^S", "queue")]
         } else {
-            let mut v = vec![("^S", "send"), ("/", "commands"), ("^↑", "tool calls"), ("^O", "access"), (("wheel / PgUp", "scroll"))];
+            let mut v = vec![("^S", "send"), ("/", "commands"), ("F4", "tasks"), ("^↑", "tool calls"), ("^O", "access"), (("wheel / PgUp", "scroll"))];
             if can_take { v.push(("^T", "open in the agent")); }
             v.push(("Esc", "back to promptpad"));
             v
         };
         let sid = self.session.as_deref().map(|s| gray(&format!("session {}", s.chars().take(8).collect::<String>()))).unwrap_or_default();
         rows.extend(footer(&st, ww, &hints, &sid));
-        Screen { rows, cursor: Some((2 + v.cx, top + v.cy)) }
+        let cursor = if self.tk.focus { None } else { Some((2 + v.cx, top + v.cy)) };
+        Screen { rows, cursor }
     }
 }
 
@@ -1347,6 +1438,16 @@ impl App {
                 store::save_config(&self.cfg);
                 c.say(format!("Access: {} ({}).", c.access.label(), c.access.blurb()), c.access == Access::Full);
             }
+            "tasks" => {
+                if args.trim().is_empty() {
+                    if !c.tk.open { c.tk.toggle(); } else { c.tk.focus = true; }
+                } else {
+                    let n = c.tk.add(args);
+                    if !c.tk.open { c.tk.toggle(); }
+                    let (d, t) = c.tk.count();
+                    c.say(format!("Added {n} task{} ({d}/{t} done). Click one to work on it.", if n == 1 { "" } else { "s" }), false);
+                }
+            }
             "subagents" => {
                 let (a, d) = (c.agent.clone(), c.dir.clone());
                 if let Some(line) = self.pick_subagent(&a, Path::new(&d))? {
@@ -1357,7 +1458,7 @@ impl App {
                 }
             }
             "help" => {
-                let mut lines = vec!["promptpad commands: /clear clears the screen and starts a fresh conversation, /subagents picks a subagent, /access read|edits|full, /exit goes back.".to_string()];
+                let mut lines = vec!["promptpad commands: /clear clears the screen and starts a fresh conversation, /tasks shows this project's tasks (/tasks [ ] text adds one), /subagents picks a subagent, /access read|edits|full, /exit goes back.".to_string()];
                 let theirs = slash::agent_commands(&c.agent, Path::new(&c.dir));
                 if theirs.is_empty() {
                     lines.push(format!("{} has no custom commands here.", c.agent.label));
@@ -1374,7 +1475,9 @@ impl App {
     }
 
     fn new_chat(&self, agent: Agent, dir: String, place: String, rec: store::ChatRecord) -> Chat {
+        let tk = TaskPane::new(crate::tasks::key(rec.project.as_deref(), &dir));
         Chat {
+            tk,
             access: Access::parse(&self.cfg.access),
             agent, dir, place,
             session: None, run: None, eof: false, got_done: false, thinking: false, blocked: false,
@@ -1413,6 +1516,7 @@ impl App {
             None => c.entries.push(Entry::Note(format!("The earlier messages of this conversation can't be shown here, but {} remembers them.", c.agent.label))),
         }
         let when = store::ago(rec.updated);
+        c.tk.scanned = c.entries.len() + 1;
         c.entries.push(Entry::Note(format!("── reopened \"{}\" (last message {when}). Write below and Ctrl+S carries on the conversation ──", rec.title)));
         self.run_chat(c, proj, stk)
     }
@@ -1433,10 +1537,10 @@ impl App {
                 let scroll = match k.k {
                     K::WheelUp => Some(3isize),
                     K::WheelDown => Some(-3),
-                    K::Up if empty && !k.ctrl && !k.alt && c.sel.is_none() && c.asking().is_none() && !c.menu_open() => Some(1),
-                    K::Down if empty && !k.ctrl && !k.alt && c.sel.is_none() && c.asking().is_none() && !c.menu_open() => Some(-1),
-                    K::Home if (k.ctrl || empty) && c.asking().is_none() => Some(isize::MAX),
-                    K::End if (k.ctrl || empty) && c.asking().is_none() => Some(isize::MIN),
+                    K::Up if empty && !c.tk.focus && !k.ctrl && !k.alt && c.sel.is_none() && c.asking().is_none() && !c.menu_open() => Some(1),
+                    K::Down if empty && !c.tk.focus && !k.ctrl && !k.alt && c.sel.is_none() && c.asking().is_none() && !c.menu_open() => Some(-1),
+                    K::Home if (k.ctrl || empty) && c.asking().is_none() && !c.tk.focus => Some(isize::MAX),
+                    K::End if (k.ctrl || empty) && c.asking().is_none() && !c.tk.focus => Some(isize::MIN),
                     _ => None,
                 };
                 if let Some(n) = scroll {
@@ -1471,7 +1575,7 @@ impl App {
                                     c.say(format!("Copied {n} character{}{how}.", if n == 1 { "" } else { "s" }), false);
                                 }
                             }
-                            _ => { c.drag = None; c.click(y as usize); }
+                            _ => { c.drag = None; c.click_at(x as usize, y as usize); }
                         }
                         continue;
                     }
@@ -1486,6 +1590,12 @@ impl App {
                         K::Char('q') if k.ctrl => { c.stop(); break 'chat; }
                         _ => if let Some(ans) = c.ask_key(&k) { c.answer(ans); },
                     }
+                    continue;
+                }
+                // The tasks panel has the keys while it's focused (Tab or a click elsewhere gives them back).
+                if c.tk.focus && !k.is_ctrl('q') {
+                    let act = c.tk.key(&k);
+                    c.task_act(act);
                     continue;
                 }
                 // Choosing tool calls: Ctrl+↑/↓ move, Enter or →/← open and close, Esc stops choosing.
@@ -1556,6 +1666,7 @@ impl App {
                         }
                         term::mouse(true);
                     }
+                    K::F(4) => c.tk.toggle(),
                     K::F(3) => { if !c.watch(None) { c.say("No background shells in this chat.", false); } }
                     K::F(2) => {
                         c.panel = !c.panel;
@@ -1597,7 +1708,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
+            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None, tk: TaskPane::default(),
         }
     }
 
@@ -2012,6 +2123,38 @@ mod tests {
     }
 
     #[test]
+    fn tasks_panel_and_ticking() {
+        let mut c = chat();
+        c.tk.add("[ ] Add a login page\n[ ] Add signup");
+        let sc = c.render();
+        assert!(strip(&sc.rows[0]).contains("☑ 0/2 tasks done"), "{}", strip(&sc.rows[0]));
+        // Clicking the count opens the panel on the right.
+        let (a, _) = c.tk.chip;
+        c.click_at(a + 1, 0);
+        assert!(c.tk.open && c.tk.focus);
+        let sc = c.render();
+        let (px, top, _) = c.tk.area.expect("drawn");
+        let row = sc.rows.iter().position(|r| strip(r).contains("☐ Add signup")).expect("task shown");
+        // Clicking a task puts it in the message box.
+        c.click_at(px + 8, row);
+        assert!(c.ed.text().starts_with("Now let's work on this task: Add signup"), "{}", c.ed.text());
+        assert!(!c.tk.focus && row >= top);
+        // Sending it doesn't tick it; Claude's "[✓]" line does.
+        c.entries.push(Entry::You(c.ed.text()));
+        c.check_tasks();
+        assert_eq!(c.tk.count(), (0, 2));
+        c.entries.push(Entry::Reply { text: "Added it.\n\n[✓] Add signup".into(), live: true });
+        c.check_tasks();
+        assert_eq!(c.tk.count(), (0, 2), "not while the reply is still coming in");
+        c.close_live();
+        c.check_tasks();
+        assert_eq!(c.tk.count(), (1, 2));
+        assert!(matches!(c.entries.last(), Some(Entry::Note(n)) if n.contains("task done: Add signup")));
+        let sc = c.render();
+        assert!(strip(&sc.rows[0]).contains("☑ 1/2 tasks done"));
+    }
+
+    #[test]
     fn paths_relative_to_project() {
         let dir = if cfg!(windows) { r"C:\Work\App" } else { "/work/app" };
         let file = if cfg!(windows) { r"Read c:\work\app\src\main.rs" } else { "Read /work/app/src/main.rs" };
@@ -2032,3 +2175,4 @@ fn waiting_on(shells: usize, subs: usize) -> String {
         (a, b) => format!("{} and {}", n(a, "shell"), n(b, "subagent")),
     }
 }
+

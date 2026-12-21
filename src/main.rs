@@ -10,6 +10,7 @@ mod session;
 mod sessions;
 mod skills;
 mod store;
+mod tasks;
 mod style;
 mod term;
 mod update;

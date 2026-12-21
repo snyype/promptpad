@@ -63,6 +63,8 @@ Every command also works with the short name `pp`.
 
 In the default mode, **inside promptpad**, the agent runs in the background and promptpad shows its replies as they arrive, with each tool call on one line and an icon for what it does. Ctrl+↑ picks a tool call and Enter opens it, to see the command, the edit as a diff, or what came back. Subagents show under the call that started them, and in a wide window a panel on the right lists the ones running and what each is doing (F2 hides it). Follow-ups go in the editor at the bottom: Enter adds a line, Ctrl+S sends, and the conversation continues. Esc stops the agent; Ctrl+T opens the same conversation in the agent's own interface.
 
+Each project keeps a **task list**. In a chat, F4 (or a click on "☑ 2/5 tasks done" in the header) opens it on the right. Add tasks with `a` or `/tasks [ ] Add a login page` (several lines add several). Click a task and "Now let's work on this task: …" goes into the message box, with a note asking Claude to end its reply with `[✓] Add a login page` when it's finished. promptpad ticks the task off when that line arrives. Space ticks one by hand; `e` edits, `d` removes, `c` clears finished ones. Tasks are kept in `~/.promptpad/tasks.json`.
+
 What the agent may do is set per send: **read only**, **can edit files** (default) or **full access**. Change it in settings (Ctrl+O), with `a` on the send screen, or with Ctrl+O during a chat. If something gets blocked, raise the access and press Ctrl+S on an empty box to retry.
 
 When Claude needs your approval for a command or an edit, or a skill asks you to choose, the message box turns into a picker: ↑/↓ and Enter, Space to tick several, or type your own answer. Read only refuses without asking; questions always reach you.
@@ -73,7 +75,7 @@ Claude Code and Codex show tool calls and keep the conversation; other agents wi
 
 ### Slash commands
 
-Type `/` at the start of an empty prompt for a menu of commands, each marked with who runs it: `✦ promptpad` (`/sessions`, `/resume`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts (`~/.codex/prompts`) show as `/prompts:name`, and promptpad fills them in for you. An agent's command is sent as a command, without your promptlate around it. A `/skill` or `/command` in your prompt is highlighted, with a card under it saying "used: /name" and whether it's a skill or a command.
+Type `/` at the start of an empty prompt for a menu of commands, each marked with who runs it: `✦ promptpad` (`/sessions`, `/resume`, `/subagents`, `/projects`, `/promptlates`, `/settings`, and in a chat `/clear`, `/tasks`, `/access`, `/exit`), `● Claude Code` for Claude's built-in, plugin and custom commands, and `★` for skills. Codex prompts (`~/.codex/prompts`) show as `/prompts:name`, and promptpad fills them in for you. An agent's command is sent as a command, without your promptlate around it. A `/skill` or `/command` in your prompt is highlighted, with a card under it saying "used: /name" and whether it's a skill or a command.
 
 ### Promptlates, stacks and sessions
 

@@ -33,6 +33,12 @@ fn block(out: &mut Vec<String>, text: &str, w: usize, first: &str, rest: &str, s
     }
 }
 
+/// A finished task's text, grayed.
+fn reply_lines_plain(text: &str, w: usize, first: &str, rest: &str) -> Vec<String> {
+    let lead = crate::style::vlen(first);
+    wrap_plain(text, w.saturating_sub(lead).max(8)).iter().enumerate().map(|(i, l)| format!("{}{}", if i == 0 { first } else { rest }, gray(l))).collect()
+}
+
 /// A reply as styled lines, each at most `w` columns wide.
 pub fn reply_lines(text: &str, w: usize) -> Vec<String> {
     let lines: Vec<&str> = text.trim_end().split('\n').collect();
@@ -70,6 +76,12 @@ pub fn reply_lines(text: &str, w: usize) -> Vec<String> {
         } else if let Some(q) = t.strip_prefix('>') {
             let bar = gray("│ ");
             block(&mut out, q.trim_start(), w, &bar, &bar, false);
+        } else if let Some((done, rest)) = list_item(t).map(|(_, r)| r).or(Some(t)).filter(|c| c.starts_with('[')).and_then(crate::tasks::checkbox) {
+            // A task list: "- [x] done", "[ ] to do".
+            let mark = if done { crate::style::green("☑ ") } else { "☐ ".to_string() };
+            let first = format!("{indent}{mark}");
+            let hang = " ".repeat(indent.len() + 2);
+            if done { out.extend(reply_lines_plain(rest, w, &first, &hang)); } else { block(&mut out, rest, w, &first, &hang, false); }
         } else if let Some((mark, rest)) = list_item(t) {
             let first = format!("{indent}{}", cyan(&mark));
             let hang = " ".repeat(indent.len() + mark.chars().count());
@@ -110,6 +122,11 @@ mod tests {
         assert_eq!(lines[0], "• one two three");
         assert!(lines[1..].iter().all(|l| l.starts_with("  ") && !l.starts_with("   ")), "{lines:?}");
         assert!(reply_lines("- one two three four five six seven", 16).iter().all(|l| vlen(l) <= 16));
+    }
+
+    #[test]
+    fn task_lists() {
+        assert_eq!(show("- [x] Add a login page\n[ ] Add signup\n[✓] Write tests", 60), vec!["☑ Add a login page", "☐ Add signup", "☑ Write tests"]);
     }
 
     #[test]

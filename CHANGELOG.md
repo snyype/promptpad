@@ -2,6 +2,14 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.0] - 2026-12-21
+
+### Added
+- **Tasks for each project.** Every project (or folder) keeps its own task list. In a chat, press F4 or click "☑ 2/5 tasks done" in the header to open it on the right, beside the conversation. Add tasks with `a` in the panel or with `/tasks [ ] Add a login page` in the message box; several lines add several tasks.
+- **Click a task to work on it.** "Now let's work on this task: …" goes into the message box, with a note asking Claude to end its reply with `[✓] Add a login page` when the task is finished. When that line arrives, promptpad ticks the task off and the count in the header goes up. You can also tick a task yourself with Space or by clicking its box. `e` edits a task, `d` removes it, and `c` clears the finished ones.
+- The main screen shows the selected project's task count in the header.
+- Task lists in replies (`- [x] done`, `[ ] to do`) show as ☑ and ☐.
+
 ## [1.8.0] - 2026-12-21
 
 ### Added
