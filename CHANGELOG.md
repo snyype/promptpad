@@ -2,6 +2,17 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.7.0] - 2026-12-21
+
+### Added
+- **promptpad keeps itself up to date.** Each time you open it, promptpad checks for a new release in the background without slowing anything down. If there is one, it downloads it, checks it and installs it, and the header shows "↑ updated to x.y.z · restart promptpad to apply". The new version runs the next time you start promptpad. If promptpad was built from source with cargo, or the update can't be installed, the header says "promptpad x.y.z is out · run pp update" instead. Set `PP_NO_AUTO_UPDATE=1` to turn the check off.
+- **Queue messages while Claude works.** Write a follow-up and press Ctrl+S while Claude is still busy. It shows at the bottom of the chat as queued and is sent as soon as Claude finishes. Several queued messages go together as one. Pressing Esc to stop Claude puts your queued messages back in the message box instead of sending them.
+- **Select text in the chat to copy it.** Drag with the mouse to highlight text, and it is copied to your clipboard when you let go. A click without dragging still opens and closes tool calls. Copying goes through the terminal and through `wl-copy`, `xclip`, `xsel`, `pbcopy` or `clip`, whichever your system has. Shift+drag still uses your terminal's own selection.
+- **Replies read like formatted text.** `**bold**` shows as bold, and `inline code` sits on a dark chip without its backticks. Lists get bullets, with long items wrapping under their text. Headings, `> quotes`, `---` rules and code blocks (with their language) are drawn too. A lone backtick, as in a half-written `` `GET /api ``, stays as you'd expect instead of turning the rest of the line into code.
+
+### Fixed
+- On Windows, `pp update` no longer leaves a broken binary if it is interrupted halfway through.
+
 ## [1.6.0] - 2026-12-21
 
 ### Added

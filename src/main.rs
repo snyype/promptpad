@@ -3,6 +3,7 @@
 
 mod agents;
 mod app;
+mod clip;
 mod editor;
 mod input;
 mod session;
@@ -115,6 +116,7 @@ fn main() -> ExitCode {
 
     update::cleanup_old();
     update::ensure_both_names();
+    update::check_in_background();
     ignore_ctrl_c();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

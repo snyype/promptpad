@@ -80,6 +80,15 @@ struct Chat {
     open_groups: HashSet<String>,
     /// Screen rows a click opens or closes, from the last draw.
     hits: Vec<(usize, Target)>,
+    /// Messages written while the agent works, sent together when it finishes:
+    /// (as typed, as sent).
+    queue: Vec<(String, String)>,
+    /// Text being selected with the mouse: where the drag started and where it
+    /// is now, as (column, row). Kept, highlighted, after the button is let go.
+    drag: Option<((usize, usize), (usize, usize))>,
+    dragging: bool,
+    /// The rows of the last draw, to read a selection from.
+    screen: Vec<String>,
     /// Scroll so the highlighted tool call shows, on the next draw.
     follow: bool,
     /// Requests from Claude waiting for the user, oldest first.
@@ -404,6 +413,22 @@ impl Chat {
                 self.entries.push(Entry::Note(format!("done in {}", took(self.turn_start.elapsed()))));
             }
         }
+        if let Some(next) = self.take_queued() { self.send(next); }
+    }
+
+    /// Queue a message while the agent works. `sent` is what goes to the agent
+    /// (commands and skills expanded), `typed` what comes back to the box on Esc.
+    fn enqueue(&mut self, typed: String, sent: String) {
+        self.queue.push((typed, sent));
+        let n = self.queue.len();
+        self.scroll_up = 0;
+        self.say(if n == 1 { "Queued. It's sent as soon as Claude finishes; Esc puts it back in the box.".to_string() } else { format!("Queued ({n} waiting). They go together when Claude finishes.") }, false);
+    }
+
+    /// Everything queued, as one message.
+    fn take_queued(&mut self) -> Option<String> {
+        if self.queue.is_empty() { return None; }
+        Some(self.queue.drain(..).map(|(_, sent)| sent).collect::<Vec<_>>().join("\n\n"))
     }
 
     fn stop(&mut self) {
@@ -412,6 +437,13 @@ impl Chat {
         self.close_live();
         self.thinking = false;
         self.entries.push(Entry::Note("Stopped. Your next message continues the conversation.".into()));
+        // Queued messages aren't sent after a stop: they go back in the box to send or change.
+        if !self.queue.is_empty() {
+            let mut parts: Vec<String> = self.queue.drain(..).map(|(typed, _)| typed).collect();
+            if !self.ed.is_empty() { parts.push(self.ed.text()); }
+            self.ed.set_text(&parts.join("\n\n"));
+            self.say("Stopped. Your queued messages are back in the box.", false);
+        }
     }
 
     /// The transcript lines, the line range of the highlighted tool call or
@@ -467,28 +499,7 @@ impl Chat {
                     for l in slash::cards(&slash::used_in(t, self.menu.cmds()), w - 2) { out.push(format!("  {l}")); }
                 }
                 Entry::Reply { text, .. } => {
-                    let mut code = false;
-                    let lines: Vec<&str> = text.trim_end().split('\n').collect();
-                    let mut i = 0;
-                    while i < lines.len() {
-                        let raw = lines[i];
-                        if !code {
-                            if let Some((rows, used)) = table::at(&lines[i..], w - 2) {
-                                out.extend(rows.into_iter().map(|r| format!("  {r}")));
-                                i += used;
-                                continue;
-                            }
-                        }
-                        i += 1;
-                        let fence = raw.trim_start().starts_with("```");
-                        for l in wrap_plain(raw, w - 2) {
-                            let styled = if fence || code { gray(&l) }
-                                else if l.starts_with('#') { bold(l.trim_start_matches('#').trim_start()) }
-                                else { hl(&l) };
-                            out.push(format!("  {styled}"));
-                        }
-                        if fence { code = !code; }
-                    }
+                    for l in md::reply_lines(text, w - 2) { out.push(format!("  {l}")); }
                 }
                 Entry::Tool(t) => {
                     let at = idx - 1;
@@ -512,6 +523,17 @@ impl Chat {
                 out.push(String::new());
                 let what = if self.thinking { "thinking" } else { "working" };
                 out.push(gray(&format!("  {spin} {what}… {}  (Esc stops it)", took(self.turn_start.elapsed()))));
+            }
+        }
+        if !self.queue.is_empty() {
+            out.push(String::new());
+            for (typed, _) in &self.queue {
+                let first = first_line(typed);
+                let more = typed.trim().lines().count().saturating_sub(1);
+                let more = if more > 0 { format!("  +{more} line{}", if more == 1 { "" } else { "s" }) } else { String::new() };
+                let room = w.saturating_sub(14 + more.chars().count()).max(8);
+                let first = if first.chars().count() > room { format!("{}…", first.chars().take(room - 1).collect::<String>()) } else { first };
+                out.push(format!("{} {}{}{}", cyan("›"), first, gray(&more), gray("  · queued")));
             }
         }
         (out, sel_lines, hits)
@@ -714,7 +736,7 @@ impl Chat {
         }
 
         let label = if self.scroll_up > 0 { yellow(&format!(" ↓ {} more lines below (wheel, PgDn or End) ", self.scroll_up)) } else { String::new() };
-        let tip = if self.running() { "type your next message while it works " } else { "Enter adds a line, Ctrl+S sends " };
+        let tip = if self.running() { "Ctrl+S queues a message for when it's done " } else { "Enter adds a line, Ctrl+S sends " };
         rows.push(join_lr(&format!("{}{label}", gray("── message ")), &gray(tip), ww, '─'));
 
         let v = self.ed.view(ww.saturating_sub(3).max(10), eh);
@@ -741,11 +763,11 @@ impl Chat {
         let st = self.status.as_ref().filter(|s| s.2.elapsed() < Duration::from_secs(5)).map(|s| (s.0.clone(), s.1));
         let can_take = self.session.is_some() && session::takeover_args(&self.agent, "").is_some();
         let hints: Vec<(&str, &str)> = if self.sel.is_some() {
-            vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("click", "open / close"), ("Esc", "back to typing")]
+            vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("click", "open / close"), ("drag", "copy"), ("Esc", "back to typing")]
         } else if self.panel && self.subagents().iter().any(|t| matches!(t.state, ToolState::Running)) && self.running() {
             vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), (("wheel / PgUp", "scroll")), ("^O", "access")]
         } else if self.running() {
-            vec![("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^O", "access"), ("^S", "send when done")]
+            vec![("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^O", "access"), ("^S", "queue")]
         } else {
             let mut v = vec![("^S", "send"), ("/", "commands"), ("^↑", "tool calls"), ("^O", "access"), (("wheel / PgUp", "scroll"))];
             if can_take { v.push(("^T", "open in the agent")); }
@@ -1082,6 +1104,53 @@ fn strip_dir(label: &str, dir: &str) -> String {
     }
 }
 
+/// The selection from `a` to `b` (either order), as (column, row) pairs, in reading order.
+fn ordered(a: (usize, usize), b: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) }
+}
+
+/// The columns of row `r` a selection covers, like a terminal's: from the
+/// start column on its first row, to the end column on its last, whole rows between.
+fn span(r: usize, s: (usize, usize), e: (usize, usize)) -> (usize, usize) {
+    (if r == s.1 { s.0 } else { 0 }, if r == e.1 { e.0 } else { usize::MAX })
+}
+
+/// The text a selection covers on screen, trailing spaces dropped from each row.
+fn selected_text(rows: &[String], a: (usize, usize), b: (usize, usize)) -> String {
+    let (s, e) = ordered(a, b);
+    let mut out = vec![];
+    for r in s.1..=e.1.min(rows.len().saturating_sub(1)) {
+        let (from, to) = span(r, s, e);
+        let mut col = 0;
+        let mut line = String::new();
+        for ch in strip(&rows[r]).chars() {
+            if col >= from && col <= to { line.push(ch); }
+            col += cw(ch);
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out.join("\n")
+}
+
+/// Show the selection in reverse video. Selected rows lose their colors while
+/// highlighted, which keeps the columns exact.
+fn highlight(rows: &mut [String], a: (usize, usize), b: (usize, usize)) {
+    let (s, e) = ordered(a, b);
+    for r in s.1..=e.1.min(rows.len().saturating_sub(1)) {
+        let (from, to) = span(r, s, e);
+        let mut col = 0;
+        let (mut line, mut inv_on) = (String::new(), false);
+        for ch in strip(&rows[r]).chars() {
+            let on = col >= from && col <= to;
+            if on != inv_on { line.push_str(if on { "\x1b[7m" } else { "\x1b[27m" }); inv_on = on; }
+            line.push(ch);
+            col += cw(ch);
+        }
+        if inv_on { line.push_str("\x1b[27m"); }
+        rows[r] = line;
+    }
+}
+
 /// "command", "commands", "search", "searches" …
 fn kind_noun(k: Kind, n: usize) -> String {
     let one = match k {
@@ -1151,7 +1220,7 @@ impl App {
             agent, dir, place,
             session: None, run: None, eof: false, got_done: false, thinking: false, blocked: false,
             turn_start: Instant::now(), entries: vec![], stderr: vec![], ed: Editor::new(""),
-            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
+            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
             rec: Some(rec),
         }
     }
@@ -1193,7 +1262,9 @@ impl App {
         term::mouse(true);
         'chat: loop {
             c.pump();
-            let sc = c.render();
+            let mut sc = c.render();
+            c.screen = sc.rows.clone();
+            if let Some((a, b)) = c.drag { highlight(&mut sc.rows, a, b); }
             draw(&sc)?;
             let wait = if c.running() { Duration::from_millis(80) } else { TICK };
             for k in input::read_keys(wait)? {
@@ -1218,10 +1289,30 @@ impl App {
                     };
                     continue;
                 }
-                // A click on a tool call or group opens or closes it.
-                if let K::Click(_, row) = k.k {
-                    c.click(row as usize);
-                    continue;
+                // The mouse: drag to select text (copied when let go), click a tool call or group to open or close it.
+                match k.k {
+                    K::Click(x, y) => { c.drag = Some(((x as usize, y as usize), (x as usize, y as usize))); c.dragging = true; continue; }
+                    K::Drag(x, y) => { if let (Some(d), true) = (c.drag.as_mut(), c.dragging) { d.1 = (x as usize, y as usize); } continue; }
+                    K::Release(x, y) => {
+                        c.dragging = false;
+                        match c.drag {
+                            Some((a, _)) if a != (x as usize, y as usize) => {
+                                let b = (x as usize, y as usize);
+                                c.drag = Some((a, b));
+                                let text = selected_text(&c.screen, a, b);
+                                if text.trim().is_empty() { c.drag = None; }
+                                else {
+                                    let n = text.chars().count();
+                                    let how = if crate::clip::copy(&text) { "" } else { " (through the terminal; install wl-copy or xclip if it doesn't paste)" };
+                                    c.say(format!("Copied {n} character{}{how}.", if n == 1 { "" } else { "s" }), false);
+                                }
+                            }
+                            _ => { c.drag = None; c.click(y as usize); }
+                        }
+                        continue;
+                    }
+                    // Anything else drops the highlight: the text under it may move.
+                    _ => if !c.dragging { c.drag = None; },
                 }
                 // Claude is waiting: keys answer it (scrolling and quitting still work).
                 if c.asking().is_some() {
@@ -1262,8 +1353,8 @@ impl App {
                         break 'chat;
                     }
                     K::Char('s') if k.ctrl => {
-                        if c.running() {
-                            c.say("Still working. Ctrl+S again when it's done, or Esc to stop it.", true);
+                        if c.running() && c.ed.is_empty() {
+                            c.say("Still working. Write a message and Ctrl+S queues it for when Claude is done.", true);
                         } else if c.ed.is_empty() {
                             if c.blocked { c.send(RETRY.into()); } else { c.say("Write a message first.", true); }
                         } else {
@@ -1275,9 +1366,9 @@ impl App {
                             }
                             let (a, d) = (c.agent.clone(), c.dir.clone());
                             self.record(&text, &a, None, "inside", &d, proj.as_deref(), stk.as_deref());
-                            let to_send = slash::prepare(&a, Path::new(&d), &text).unwrap_or(text);
+                            let to_send = slash::prepare(&a, Path::new(&d), &text).unwrap_or_else(|| text.clone());
                             c.ed.set_text("");
-                            c.send(to_send);
+                            if c.running() { c.enqueue(text, to_send); } else { c.send(to_send); }
                         }
                     }
                     K::Char('o') if k.ctrl => {
@@ -1337,7 +1428,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
+            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
         }
     }
 
@@ -1668,10 +1759,48 @@ mod tests {
     }
 
     #[test]
+    fn queued_messages_go_together() {
+        let mut c = chat();
+        assert_eq!(c.take_queued(), None);
+        c.enqueue("fix the test".into(), "fix the test".into());
+        c.enqueue("/dataviz chart it".into(), "<expanded skill> chart it".into());
+        let text = strip(&c.transcript(80).0.join("\n"));
+        assert!(text.contains("› fix the test  · queued") && text.contains("› /dataviz chart it  · queued"), "{text}");
+        assert_eq!(c.take_queued().as_deref(), Some("fix the test\n\n<expanded skill> chart it"), "sent as expanded, in order");
+        assert!(c.queue.is_empty());
+    }
+
+    #[test]
+    fn stopping_puts_queued_messages_back() {
+        let mut c = chat();
+        c.enqueue("first\nsecond line".into(), "first\nsecond line".into());
+        c.ed.set_text("draft");
+        c.stop();
+        assert!(c.queue.is_empty(), "nothing is sent after a stop");
+        assert_eq!(c.ed.text(), "first\nsecond line\n\ndraft");
+    }
+
+    #[test]
+    fn selecting_reads_what_is_on_screen() {
+        let rows = vec!["\x1b[1m  hello world\x1b[22m   ".to_string(), "  second line".into(), "  third".into()];
+        assert_eq!(selected_text(&rows, (2, 0), (6, 0)), "hello");
+        assert_eq!(selected_text(&rows, (8, 0), (7, 1)), "world\n  second", "from the start column to the end column, both included");
+        assert_eq!(selected_text(&rows, (7, 1), (8, 0)), "world\n  second", "dragging upwards selects the same");
+        let mut shown = rows.clone();
+        highlight(&mut shown, (2, 0), (6, 0));
+        assert_eq!(shown[0], "  \x1b[7mhello\x1b[27m world   ");
+        assert_eq!(shown[1], rows[1], "rows outside are untouched");
+    }
+
+    #[test]
     fn left_clicks_are_keys() {
         use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let ev = Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 4, row: 7, modifiers: KeyModifiers::NONE });
         assert_eq!(crate::input::map_for_test(ev).map(|k| k.k), Some(K::Click(4, 7)));
+        let ev = Event::Mouse(MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), column: 9, row: 7, modifiers: KeyModifiers::NONE });
+        assert_eq!(crate::input::map_for_test(ev).map(|k| k.k), Some(K::Drag(9, 7)));
+        let ev = Event::Mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 9, row: 7, modifiers: KeyModifiers::NONE });
+        assert_eq!(crate::input::map_for_test(ev).map(|k| k.k), Some(K::Release(9, 7)));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 static ENHANCED: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// Ask the terminal for mouse wheel and click events (Shift+drag still selects text).
+/// Ask the terminal for mouse wheel, click and drag events (Shift+drag still uses the terminal's own selection).
 pub fn mouse(on: bool) {
     if MOUSE.swap(on, Ordering::SeqCst) == on { return; }
     let mut o = io::stdout();

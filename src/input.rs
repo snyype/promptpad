@@ -28,8 +28,10 @@ pub enum K {
     /// The mouse wheel (only where promptpad asks for mouse events: the chat).
     WheelUp,
     WheelDown,
-    /// A left click at (column, row), counted from 0 at the top left.
+    /// The left button pressed, dragged and let go at (column, row), counted from 0 at the top left.
     Click(u16, u16),
+    Drag(u16, u16),
+    Release(u16, u16),
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +105,8 @@ fn map(ev: Event) -> Option<Key> {
             MouseEventKind::ScrollUp => Some(Key::new(K::WheelUp)),
             MouseEventKind::ScrollDown => Some(Key::new(K::WheelDown)),
             MouseEventKind::Down(MouseButton::Left) => Some(Key::new(K::Click(m.column, m.row))),
+            MouseEventKind::Drag(MouseButton::Left) => Some(Key::new(K::Drag(m.column, m.row))),
+            MouseEventKind::Up(MouseButton::Left) => Some(Key::new(K::Release(m.column, m.row))),
             _ => None,
         },
         _ => None,

@@ -5,16 +5,16 @@
 //! table is wider than the screen. `**bold**` and `` `code` `` inside cells are
 //! styled and their markers dropped, so columns line up on what is shown.
 
-use crate::style::{bold, cw, gray};
+use crate::style::{bold, chip, cw, gray, hl};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Align { Left, Center, Right }
 
 #[derive(Clone, Copy, PartialEq)]
-enum St { Plain, Bold, Code }
+pub(super) enum St { Plain, Bold, Code }
 
 /// One cell's visible text, one style per character.
-type Cell = Vec<(char, St)>;
+pub(super) type Cell = Vec<(char, St)>;
 
 /// The cells of a `| a | b |` row, or None if the line isn't a table row.
 /// A `|` inside backticks or written `\|` stays part of its cell.
@@ -56,14 +56,15 @@ fn separator(row: &[String]) -> Option<Vec<Align>> {
 }
 
 /// Inline markdown in a cell: `**bold**`, `__bold__` and `` `code` ``.
-fn inline(s: &str) -> Cell {
+pub(super) fn inline(s: &str) -> Cell {
     let ch: Vec<char> = s.chars().collect();
     let mut out = vec![];
     let (mut b, mut code) = (false, false);
     let mut i = 0;
     while i < ch.len() {
         let c = ch[i];
-        if c == '`' { code = !code; i += 1; continue; }
+        // A backtick only opens code when another one closes it: "`Get /x" stays as typed.
+        if c == '`' && (code || ch[i + 1..].contains(&'`')) { code = !code; i += 1; continue; }
         if !code && (c == '*' || c == '_') && ch.get(i + 1) == Some(&c) {
             // Only a pair that closes later in the cell counts as bold.
             let closes = b || ch[i + 2..].windows(2).any(|w| w[0] == c && w[1] == c);
@@ -75,10 +76,10 @@ fn inline(s: &str) -> Cell {
     out
 }
 
-fn width(c: &[(char, St)]) -> usize { c.iter().map(|&(ch, _)| cw(ch)).sum() }
+pub(super) fn width(c: &[(char, St)]) -> usize { c.iter().map(|&(ch, _)| cw(ch)).sum() }
 
 /// Wrap a cell to `w` columns, breaking after a space when one is on the line.
-fn wrap(cell: &Cell, w: usize) -> Vec<Cell> {
+pub(super) fn wrap(cell: &Cell, w: usize) -> Vec<Cell> {
     let w = w.max(1);
     let mut lines = vec![];
     let mut cur: Cell = vec![];
@@ -106,7 +107,7 @@ fn wrap(cell: &Cell, w: usize) -> Vec<Cell> {
     lines
 }
 
-fn paint(c: &[(char, St)], header: bool) -> String {
+pub(super) fn paint(c: &[(char, St)], header: bool) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < c.len() {
@@ -115,10 +116,10 @@ fn paint(c: &[(char, St)], header: bool) -> String {
         while j < c.len() && c[j].1 == st { j += 1; }
         let s: String = c[i..j].iter().map(|&(ch, _)| ch).collect();
         out.push_str(&match st {
-            St::Code => format!("\x1b[36m{s}\x1b[39m"),
+            St::Code => chip(&s),
             St::Bold => bold(&s),
             St::Plain if header => bold(&s),
-            St::Plain => s,
+            St::Plain => hl(&s),
         });
         i = j;
     }

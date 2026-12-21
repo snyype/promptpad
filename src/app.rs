@@ -16,6 +16,7 @@ mod chat;
 mod settings;
 mod more;
 mod slash;
+mod md;
 mod table;
 use more::Nav;
 use std::collections::HashMap;
@@ -74,7 +75,13 @@ fn project_tabs(active: usize) -> String {
 }
 
 fn header(title: &str, right: &str, w: usize) -> String {
-    join_lr(&format!("{} {title}", inv(&bold(" promptpad "))), right, w, ' ')
+    let left = format!("{} {title}", inv(&bold(" promptpad ")));
+    // A newer promptpad, found in the background: shown on every screen while there's room.
+    if let Some(n) = crate::update::notice() {
+        let with = format!("{}   {right}", green(&format!("↑ {n}")));
+        if vlen(&left) + vlen(&with) + 2 <= w { return join_lr(&left, &with, w, ' '); }
+    }
+    join_lr(&left, right, w, ' ')
 }
 
 fn footer(st: &Status, w: usize, hints: &[(&str, &str)], right: &str) -> [String; 2] {
