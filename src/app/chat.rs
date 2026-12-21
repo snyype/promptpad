@@ -638,6 +638,24 @@ fn wants_to(a: &session::Ask) -> String {
 impl Chat {
     fn asking(&self) -> Option<&session::Ask> { self.asks.first() }
 
+    /// /clear: a fresh conversation and an empty screen. The old one stays
+    /// reachable through promptpad --resume.
+    fn clear(&mut self) {
+        self.session = None;
+        self.blocked = false;
+        self.thinking = false;
+        self.entries.clear();
+        self.stderr.clear();
+        self.sel = None;
+        self.scroll_up = 0;
+        // The next message starts a chat of its own in promptpad --resume.
+        if let Some(r) = self.rec.as_mut() {
+            let now = store::now_ms();
+            *r = store::ChatRecord { session: String::new(), title: String::new(), created: now, updated: now, messages: 0, ..r.clone() };
+        }
+        self.entries.push(Entry::Note("Fresh conversation. The agent starts with nothing from before.".into()));
+    }
+
     fn menu_open(&self) -> bool { !self.menu.rows(&self.ed, 80).is_empty() }
 
     /// Lines for the request panel, in place of the message box, and the cursor in it.
@@ -904,15 +922,8 @@ impl App {
             "exit" => return Ok(true),
             "clear" => {
                 if c.running() { c.say("Still working. Esc stops it first.", true); return Ok(false); }
-                c.session = None;
-                c.blocked = false;
-                // The next message starts a chat of its own in promptpad --resume.
-                if let Some(r) = c.rec.as_mut() {
-                    let now = store::now_ms();
-                    *r = store::ChatRecord { session: String::new(), title: String::new(), created: now, updated: now, messages: 0, ..r.clone() };
-                }
-                c.entries.push(Entry::Note("── fresh conversation: the agent won't remember anything above ──".into()));
-                c.scroll_up = 0;
+                c.clear();
+                c.say("Cleared. The old conversation is still in promptpad --resume.", false);
             }
             "access" => {
                 c.access = match args.to_lowercase().as_str() {
@@ -936,7 +947,7 @@ impl App {
                 }
             }
             "help" => {
-                let mut lines = vec!["promptpad commands: /clear starts a fresh conversation, /subagents picks a subagent, /access read|edits|full, /exit goes back.".to_string()];
+                let mut lines = vec!["promptpad commands: /clear clears the screen and starts a fresh conversation, /subagents picks a subagent, /access read|edits|full, /exit goes back.".to_string()];
                 let theirs = slash::agent_commands(&c.agent, Path::new(&c.dir));
                 if theirs.is_empty() {
                     lines.push(format!("{} has no custom commands here.", c.agent.label));
@@ -1328,6 +1339,23 @@ mod tests {
         let m = |kind| Event::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE });
         assert_eq!(crate::input::map_for_test(m(MouseEventKind::ScrollUp)).map(|k| k.k), Some(K::WheelUp));
         assert_eq!(crate::input::map_for_test(m(MouseEventKind::ScrollDown)).map(|k| k.k), Some(K::WheelDown));
+    }
+
+    #[test]
+    fn clear_empties_the_screen() {
+        let mut c = chat();
+        c.session = Some("s1".into());
+        c.entries.push(Entry::You("old prompt".into()));
+        c.apply(Ev::Text("old reply".into()));
+        c.apply(Ev::Tool { id: "t".into(), label: "Read a.rs".into(), kind: Kind::Read, input: String::new(), parent: None });
+        c.sel = Some(2);
+        c.scroll_up = 5;
+        c.clear();
+        assert_eq!(c.session, None, "the next message starts a new conversation");
+        assert_eq!((c.entries.len(), c.sel, c.scroll_up), (1, None, 0));
+        assert!(matches!(&c.entries[0], Entry::Note(n) if n.starts_with("Fresh conversation")));
+        let text = c.transcript(80).0.join("\n");
+        assert!(!text.contains("old prompt") && !text.contains("old reply") && !text.contains("Read a.rs"));
     }
 
     #[test]

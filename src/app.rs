@@ -848,8 +848,9 @@ impl App {
             };
             return self.chat(agent, text, &raw, dir, place, proj, stk);
         }
+        let full = Access::parse(&self.cfg.access) == Access::Full;
         let note = format!("promptpad → {} ({mode}) in {dir}", agent.label);
-        let ok = self.external(&note, mode == "headless", || agents::run(&agent, &text, &mode, Path::new(&dir)).map(|_| ()))?;
+        let ok = self.external(&note, mode == "headless", || agents::run(&agent, &text, &mode, Path::new(&dir), full).map(|_| ()))?;
         if ok {
             self.record(&raw, &agent, tpl.as_deref(), &mode, &dir, proj.as_deref(), stk.as_deref());
             self.ed.set_text("");

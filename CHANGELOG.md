@@ -2,6 +2,12 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.4.1] - 2026-12-21
+
+### Fixed
+- `/clear` in a chat now clears the screen too, not only the agent's memory. The old conversation is still in `promptpad --resume`.
+- With full access, Claude no longer stops to ask permission for commands or file writes. promptpad starts it with `--dangerously-skip-permissions`, in chats and in launches to the terminal. Questions from Claude or a skill still show up for you to answer.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added

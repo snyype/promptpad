@@ -200,13 +200,23 @@ pub(crate) fn spawn_inherit(a: &Agent, args: Vec<String>, cwd: &Path) -> io::Res
     Ok(c.status()?.code().unwrap_or(-1))
 }
 
-pub fn run(a: &Agent, prompt: &str, mode: &str, cwd: &Path) -> io::Result<i32> {
+pub fn run(a: &Agent, prompt: &str, mode: &str, cwd: &Path, full: bool) -> io::Result<i32> {
     let tpl = if mode == "headless" && !a.headless_args.is_empty() { &a.headless_args } else { &a.args };
     let pf = &store::paths().last_prompt;
     fs::write(pf, prompt)?;
     let pfs = pf.to_string_lossy();
-    let args = tpl.iter().map(|x| x.replace("{promptFile}", &pfs).replace("{prompt}", prompt)).collect();
+    let args = launch_args(a, tpl, prompt, &pfs, full);
     spawn_inherit(a, args, cwd)
+}
+
+/// The arguments for a launch outside promptpad. With full access Claude starts
+/// with --dangerously-skip-permissions, so it never stops to ask.
+fn launch_args(a: &Agent, tpl: &[String], prompt: &str, prompt_file: &str, full: bool) -> Vec<String> {
+    let mut args: Vec<String> = tpl.iter().map(|x| x.replace("{promptFile}", prompt_file).replace("{prompt}", prompt)).collect();
+    if full && a.kind == "claude" && !args.iter().any(|x| x == "--dangerously-skip-permissions") {
+        args.insert(0, "--dangerously-skip-permissions".into());
+    }
+    args
 }
 
 pub fn login(a: &Agent) -> io::Result<i32> {
@@ -347,5 +357,20 @@ mod tests {
     fn env_expansion() {
         std::env::set_var("PP_TEST_X", "val");
         assert_eq!(expand_env("a${env:PP_TEST_X}b${env:PP_NOPE_Y}c"), "avalbc");
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn full_access_skips_claude_permissions() {
+        let a = create("claude", "c", NewAgent::default());
+        let tpl = vec!["{prompt}".to_string()];
+        assert_eq!(launch_args(&a, &tpl, "hi", "f", true), ["--dangerously-skip-permissions", "hi"]);
+        assert_eq!(launch_args(&a, &tpl, "hi", "f", false), ["hi"]);
+        let x = create("codex", "x", NewAgent::default());
+        assert_eq!(launch_args(&x, &tpl, "hi", "f", true), ["hi"], "the flag is Claude's alone");
     }
 }

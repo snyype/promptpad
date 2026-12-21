@@ -53,7 +53,7 @@ pub(super) const MAIN: &[(&str, &str)] = &[
 
 /// promptpad's commands during a chat.
 pub(super) const CHAT: &[(&str, &str)] = &[
-    ("clear", "start a fresh conversation with the agent"),
+    ("clear", "clear the screen and start a fresh conversation"),
     ("subagents", "pick a subagent for the agent to use"),
     ("access", "what the agent may do: read, edits or full"),
     ("help", "list these commands"),

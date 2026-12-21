@@ -88,6 +88,8 @@ pub fn build_args(a: &Agent, prompt: &str, access: Access, session: Option<&str>
             // approval and ask the user its questions instead of refusing.
             let mut v = s(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                 "--permission-prompt-tool", "stdio", "--permission-mode", mode]);
+            // Full access: Claude skips every permission check, as the user chose in promptpad.
+            if access == Access::Full && !v.iter().any(|x| x == "--dangerously-skip-permissions") { v.push("--dangerously-skip-permissions".into()); }
             v.extend(extra_flags(a, &["-p", "--print"]));
             if let Some(id) = session { v.extend(s(&["--resume", id])); }
             let hello = serde_json::json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize", "hooks": null } });
@@ -687,6 +689,11 @@ impl Run {
                     };
                     for e in evs {
                         let e = match e {
+                            // Full access: approve at once, never ask. Questions still go to the user.
+                            Ev::Ask(a) if access == Access::Full && !a.is_question() => {
+                                control_response(&input, &a.request_id, serde_json::json!({ "behavior": "allow", "updatedInput": a.input }));
+                                continue;
+                            }
                             // Read only: refuse at once, without asking. Questions still go to the user.
                             Ev::Ask(a) if access == Access::ReadOnly && !a.is_question() => {
                                 control_response(&input, &a.request_id, serde_json::json!({ "behavior": "deny", "message": READ_ONLY_REFUSAL }));
@@ -887,6 +894,11 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--resume", "s1"]));
         assert_eq!(a.iter().filter(|x| *x == "-p").count(), 1);
 
+        let (full, _) = build_args(&c, "go", Access::Full, None);
+        assert!(full.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]) && full.iter().any(|x| x == "--dangerously-skip-permissions"));
+        let (edits, _) = build_args(&c, "go", Access::Edits, None);
+        assert!(!edits.iter().any(|x| x == "--dangerously-skip-permissions"), "only with full access");
+
         let x = create("codex", "x", NewAgent::default());
         let (a, stdin) = build_args(&x, "go", Access::ReadOnly, None);
         assert_eq!(a, vec!["exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "go"]);
@@ -964,6 +976,33 @@ mod tests {
         assert!(asked, "the question reached promptpad");
         assert!(text.to_lowercase().contains("mango"), "Claude got the answer: {text}");
         assert!(dir.join("choice.txt").exists(), "the approved command ran");
+    }
+
+    #[test]
+    #[ignore]
+    fn real_claude_full_access() {
+        let dir = std::env::temp_dir().join("pp-real-full");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let a = create("claude", "claude", NewAgent::default());
+        // Writing into .claude and a compound command normally stop Claude for approval.
+        let prompt = "Run this exact shell command: echo one > a.txt && echo two > .claude/b.txt && cat a.txt . Reply with just its output.";
+        let run = Run::start(&a, prompt, Access::Full, None, &dir).expect("claude starts");
+        let (mut asked, mut text) = (0, String::new());
+        let t = std::time::Instant::now();
+        loop {
+            match run.rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Ev::Ask(q)) => { asked += 1; println!("asked: {} {}", q.tool, q.input); run.deny(&q, "the test refuses"); }
+                Ok(Ev::Text(s)) => text.push_str(&s),
+                Ok(Ev::Eof) => break,
+                Ok(_) => {}
+                Err(_) if t.elapsed() > Duration::from_secs(240) => panic!("timed out"),
+                Err(_) => {}
+            }
+        }
+        println!("asked {asked} reply {text:?}");
+        assert_eq!(asked, 0, "full access never asks");
+        assert!(dir.join("a.txt").exists() && dir.join(".claude/b.txt").exists(), "the command ran");
     }
 
     #[test]
