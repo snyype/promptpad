@@ -2,6 +2,11 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.10.1] - 2026-12-21
+
+### Fixed
+- Diffs Claude writes in a reply (a ```diff or ```patch code block) now show removed lines on a red band and added lines on a green band, like file changes, instead of as plain text.
+
 ## [1.10.0] - 2026-12-21
 
 ### Added

@@ -51,6 +51,8 @@ pub fn reply_rows(text: &str, w: usize) -> Vec<(String, Row)> {
     let mut out = vec![];
     let mut kinds = vec![];
     let mut code = false;
+    // A ```diff block: removed lines red, added lines green, like a file change.
+    let mut diff = false;
     let mut i = 0;
     while i < lines.len() {
         let raw = lines[i];
@@ -58,6 +60,7 @@ pub fn reply_rows(text: &str, w: usize) -> Vec<(String, Row)> {
         if t.starts_with("```") {
             code = !code;
             let lang = t.trim_start_matches('`').trim();
+            diff = code && matches!(lang.to_lowercase().as_str(), "diff" | "patch");
             out.push(gray(&if code && !lang.is_empty() { format!("┌ {lang}") } else if code { "┌".to_string() } else { "└".to_string() }));
             kinds.resize(out.len() - 1, Row::Text);
             kinds.push(Row::Fence);
@@ -66,7 +69,13 @@ pub fn reply_rows(text: &str, w: usize) -> Vec<(String, Row)> {
         }
         if code {
             for (j, l) in wrap_plain(raw, w.saturating_sub(2)).into_iter().enumerate() {
-                out.push(format!("{}{}", gray("│ "), cyan(&l)));
+                let cw = w.saturating_sub(2);
+                let body = if !diff { cyan(&l) }
+                    else if raw.starts_with('+') && !raw.starts_with("+++") { crate::style::diff_add(&l, cw) }
+                    else if raw.starts_with('-') && !raw.starts_with("---") { crate::style::diff_del(&l, cw) }
+                    else if raw.starts_with("@@") { cyan(&l) }
+                    else { gray(&l) };
+                out.push(format!("{}{body}", gray("│ ")));
                 kinds.resize(out.len() - 1, Row::Text);
                 kinds.push(if j == 0 { Row::Code } else { Row::CodeCont });
             }
@@ -143,6 +152,16 @@ mod tests {
     #[test]
     fn task_lists() {
         assert_eq!(show("- [x] Add a login page\n[ ] Add signup\n[✓] Write tests", 60), vec!["☑ Add a login page", "☐ Add signup", "☑ Write tests"]);
+    }
+
+    #[test]
+    fn diff_blocks_are_red_and_green() {
+        let rows = reply_rows("```diff\n-**Enter adds a line.**\n+**Enter adds a line. (demo)**\n context\n```", 60);
+        assert!(rows[1].0.contains("48;5;52m-**Enter"), "removed: red band {:?}", rows[1].0);
+        assert!(rows[2].0.contains("48;5;22m+**Enter"), "added: green band {:?}", rows[2].0);
+        assert!(!rows[3].0.contains("48;5;"), "context stays plain");
+        let plain = reply_rows("```\n-x\n```", 60);
+        assert!(!plain[1].0.contains("48;5;"), "only diff blocks are colored");
     }
 
     #[test]
