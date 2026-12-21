@@ -63,7 +63,7 @@ impl TaskPane {
 
     pub(super) fn count(&self) -> (usize, usize) { tasks::count(&self.list) }
 
-    /// "☑ 2/5 tasks done" (or "☑ 0 tasks"), for the header.
+    /// "2/5 tasks done" (or "0 tasks", or "✓ 5/5 tasks done"), for the header.
     pub(super) fn summary(&self) -> String {
         let (d, n) = self.count();
         tasks::label(d, n)
@@ -211,7 +211,7 @@ impl TaskPane {
     pub(super) fn render(&mut self, w: usize, h: usize, place: &str) -> Vec<String> {
         let (d, n) = self.count();
         let tw = w.saturating_sub(4).max(4);
-        let mut out = vec![join_lr(&bold("☑ Tasks"), &gray(&crate::style::short_path(place, w.saturating_sub(10).max(4))), w, ' ')];
+        let mut out = vec![join_lr(&bold("Tasks"), &gray(&crate::style::short_path(place, w.saturating_sub(10).max(4))), w, ' ')];
         if n > 0 {
             let label = format!(" {d}/{n} done");
             let bw = w.saturating_sub(vlen(&label)).max(4);
@@ -230,7 +230,7 @@ impl TaskPane {
         for (i, t) in self.list.iter().enumerate() {
             let on = i == self.sel && self.focus;
             let mark = if on { cyan("›") } else { " ".into() };
-            let bx = if t.done { green("☑") } else if on { cyan("☐") } else { "☐".into() };
+            let bx = if t.done { green("✓") } else if on { cyan("○") } else { "○".into() };
             let editing = self.edit == Some(i);
             let text = if editing { format!("{}█", self.input.as_deref().unwrap_or("")) } else { t.text.clone() };
             let start = body.len();
@@ -316,17 +316,17 @@ mod tests {
     fn drawn_panel_and_clicks() {
         let mut p = pane();
         let rows: Vec<String> = p.render(40, 20, "shop").iter().map(|l| strip(l)).collect();
-        assert!(rows[0].starts_with("☑ Tasks") && rows[0].ends_with("shop"), "{rows:?}");
+        assert!(rows[0].starts_with("Tasks") && rows[0].ends_with("shop"), "{rows:?}");
         assert!(rows[1].ends_with(" 0/3 done"), "{rows:?}");
-        assert_eq!(rows[3], "› ☐ Add a login page");
-        assert_eq!(rows[4], "  ☐ Add signup");
+        assert_eq!(rows[3], "› ○ Add a login page");
+        assert_eq!(rows[4], "  ○ Add signup");
         // The box ticks; the text highlights, then asks.
         assert!(matches!(p.click(2, 4), Act::Say(_)));
         assert!(p.list[1].done);
         assert_eq!(p.click(10, 5), Act::Ask(tasks::ask(&p.list[2])));
         assert_eq!(p.sel, 2);
         let rows: Vec<String> = p.render(40, 20, "shop").iter().map(|l| strip(l)).collect();
-        assert!(rows[4].starts_with("  ☑ Add signup") && rows[1].ends_with(" 1/3 done"), "{rows:?}");
+        assert!(rows[4].starts_with("  ✓ Add signup") && rows[1].ends_with(" 1/3 done"), "{rows:?}");
         // "+ add a task" opens the input.
         let add = rows.iter().position(|r| r.contains("+ add a task")).unwrap();
         p.click(4, add);

@@ -58,10 +58,13 @@ pub fn save(key: &str, list: &[Task]) {
 /// (done, total) for a list.
 pub fn count(list: &[Task]) -> (usize, usize) { (list.iter().filter(|t| t.done).count(), list.len()) }
 
-/// The header's task chip: "☑ 0 tasks" while the list is empty, then "☑ 2/5 tasks done".
+/// The header's task chip: "0 tasks" while the list is empty, then "2/5 tasks done", and
+/// "✓ 5/5 tasks done" once all are done. No ☑: cmd and PowerShell draw it two cells wide.
 pub fn label(done: usize, total: usize) -> String {
-    if total == 0 { return "☑ 0 tasks".into(); }
-    format!("☑ {done}/{total} task{} done", if total == 1 { "" } else { "s" })
+    if total == 0 { return "0 tasks".into(); }
+    let s = if total == 1 { "" } else { "s" };
+    // The check only once every task is done.
+    if done == total { format!("✓ {done}/{total} task{s} done") } else { format!("{done}/{total} task{s} done") }
 }
 
 /// Strip a list marker ("- ", "* ", "3. ") from the front of a line.
@@ -135,9 +138,10 @@ mod tests {
 
     #[test]
     fn header_label() {
-        assert_eq!(label(0, 0), "☑ 0 tasks");
-        assert_eq!(label(0, 1), "☑ 0/1 task done");
-        assert_eq!(label(2, 5), "☑ 2/5 tasks done");
+        assert_eq!(label(0, 0), "0 tasks");
+        assert_eq!(label(0, 1), "0/1 task done");
+        assert_eq!(label(2, 5), "2/5 tasks done");
+        assert_eq!(label(5, 5), "✓ 5/5 tasks done", "the check only once all are done");
     }
 
     #[test]

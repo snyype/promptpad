@@ -20,7 +20,7 @@ Windows (PowerShell):
 irm https://snyype.github.io/promptpad/install.ps1 | iex
 ```
 
-The installer picks the build for your OS and CPU, checks its SHA-256 checksum, installs `promptpad` (plus the short name `pp`) to `~/.promptpad/bin` (set `PP_INSTALL_DIR` to change that) and adds it to your PATH.
+The installer picks the build for your OS and CPU, checks its SHA-256 checksum, installs `promptpad` (plus the short name `pp`) to `~/.promptpad/bin` (set `PP_INSTALL_DIR` to change that) and adds it to your PATH. On Windows it also turns off Windows Terminal's "you are about to paste multiple lines" warning, which otherwise interrupts every paste into promptpad, unless you've already set that option. It backs up the settings file first. Set `PP_NO_TERMINAL_SETUP=1` to skip this.
 
 From source: `cargo install --git https://github.com/snyype/promptpad`
 

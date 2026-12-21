@@ -1523,7 +1523,7 @@ MODES (Ctrl+O, or m on the send screen)
   in settings, with a on the send screen, or Ctrl+O during a chat.
   In a chat: Ctrl+↑ picks a tool call, Enter opens it. Subagents and what
   they are doing show on the right in wide windows; F2 hides or shows them.
-  Tasks: each project keeps a task list. F4 (or the “☑ 2/5 tasks done” in
+  Tasks: each project keeps a task list. F4 (or the “2/5 tasks done” in
   the header) opens it on the right; /tasks [ ] Add a login page adds one.
   Click a task to put “now let's work on this task” in the message box.
   Claude ticks it off by writing “[✓] Add a login page” in a reply; space

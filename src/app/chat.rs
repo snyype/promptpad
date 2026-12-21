@@ -391,7 +391,7 @@ impl Chat {
         let (d, n) = self.tk.count();
         let at_end = !matches!(self.entries.last(), Some(Entry::Reply { live: true, .. }));
         for name in &done {
-            if at_end { self.entries.push(Entry::Note(format!("☑ task done: {name}  ({d}/{n})"))); }
+            if at_end { self.entries.push(Entry::Note(format!("✓ task done: {name}  ({d}/{n})"))); }
         }
         self.tk.scanned = self.tk.scanned.max(if at_end { self.entries.len() } else { 0 });
         self.say(format!("Task done: {} ({d}/{n} done).", done.join(", ")), false);
@@ -2332,7 +2332,7 @@ mod tests {
         // The chip is how the task list is found, so it is there before the first task.
         let mut c = chat();
         let sc = c.render();
-        assert!(strip(&sc.rows[0]).contains("☑ 0 tasks"), "{}", strip(&sc.rows[0]));
+        assert!(strip(&sc.rows[0]).contains("0 tasks"), "{}", strip(&sc.rows[0]));
         let (a, b) = c.tk.chip;
         assert!(b > a, "clickable");
         c.click_at(a + 1, 0);
@@ -2344,14 +2344,14 @@ mod tests {
         let mut c = chat();
         c.tk.add("[ ] Add a login page\n[ ] Add signup");
         let sc = c.render();
-        assert!(strip(&sc.rows[0]).contains("☑ 0/2 tasks done"), "{}", strip(&sc.rows[0]));
+        assert!(strip(&sc.rows[0]).contains("0/2 tasks done") && !strip(&sc.rows[0]).contains("✓ 0/2"), "{}", strip(&sc.rows[0]));
         // Clicking the count opens the panel on the right.
         let (a, _) = c.tk.chip;
         c.click_at(a + 1, 0);
         assert!(c.tk.open && c.tk.focus);
         let sc = c.render();
         let (px, top, _) = c.tk.area.expect("drawn");
-        let row = sc.rows.iter().position(|r| strip(r).contains("☐ Add signup")).expect("task shown");
+        let row = sc.rows.iter().position(|r| strip(r).contains("○ Add signup")).expect("task shown");
         // Clicking a task puts it in the message box.
         c.click_at(px + 8, row);
         assert!(c.ed.text().starts_with("Now let's work on this task: Add signup"), "{}", c.ed.text());
@@ -2368,7 +2368,7 @@ mod tests {
         assert_eq!(c.tk.count(), (1, 2));
         assert!(matches!(c.entries.last(), Some(Entry::Note(n)) if n.contains("task done: Add signup")));
         let sc = c.render();
-        assert!(strip(&sc.rows[0]).contains("☑ 1/2 tasks done"));
+        assert!(strip(&sc.rows[0]).contains("1/2 tasks done") && !strip(&sc.rows[0]).contains("✓ 1/2"));
     }
 
     #[test]

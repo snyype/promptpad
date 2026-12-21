@@ -100,7 +100,7 @@ pub fn reply_rows(text: &str, w: usize) -> Vec<(String, Row)> {
             block(&mut out, q.trim_start(), w, &bar, &bar, false);
         } else if let Some((done, rest)) = list_item(t).map(|(_, r)| r).or(Some(t)).filter(|c| c.starts_with('[')).and_then(crate::tasks::checkbox) {
             // A task list: "- [x] done", "[ ] to do".
-            let mark = if done { crate::style::green("☑ ") } else { "☐ ".to_string() };
+            let mark = if done { crate::style::green("✓ ") } else { "○ ".to_string() };
             let first = format!("{indent}{mark}");
             let hang = " ".repeat(indent.len() + 2);
             if done { out.extend(reply_lines_plain(rest, w, &first, &hang)); } else { block(&mut out, rest, w, &first, &hang, false); }
@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn task_lists() {
-        assert_eq!(show("- [x] Add a login page\n[ ] Add signup\n[✓] Write tests", 60), vec!["☑ Add a login page", "☐ Add signup", "☑ Write tests"]);
+        assert_eq!(show("- [x] Add a login page\n[ ] Add signup\n[✓] Write tests", 60), vec!["✓ Add a login page", "○ Add signup", "✓ Write tests"]);
     }
 
     #[test]

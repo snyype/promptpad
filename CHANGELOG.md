@@ -2,6 +2,14 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.10.2] - 2026-12-22
+
+### Fixed
+- In cmd and PowerShell windows the task count no longer runs into its check box ("☑0 tasks"). The header now reads "0 tasks" or "1/3 tasks done", and shows a check only once every task is done ("✓ 3/3 tasks done"). Task lists in the F4 panel and in replies use ✓ for done and ○ for to do, which every console draws one cell wide.
+
+### Changed
+- The Windows installer turns off Windows Terminal's "you are about to paste multiple lines" warning, so pasting into promptpad doesn't stop to ask. A paste in promptpad is only text and never sends anything. The installer leaves the option alone if you've already set it, keeps a backup of the settings file, and skips this when `PP_NO_TERMINAL_SETUP=1` is set. The change applies to every Windows Terminal tab; turn the warning back on in Terminal Settings > Interaction.
+
 ## [1.10.1] - 2026-12-21
 
 ### Fixed

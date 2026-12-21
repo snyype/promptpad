@@ -42,6 +42,31 @@ try {
         $env:Path = "$env:Path;$dir"
         Write-Host "Added $dir to your PATH. New terminals will find promptpad."
     }
+    # Windows Terminal asks before every multi-line paste, even into promptpad, where a
+    # paste is only text and never sends. Turn that warning off, unless you already
+    # chose a setting for it. PP_NO_TERMINAL_SETUP=1 skips this.
+    if (-not $env:PP_NO_TERMINAL_SETUP) {
+        $wt = @(
+            "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json",
+            "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json",
+            "$env:LOCALAPPDATA\Microsoft\Windows Terminal\settings.json"
+        )
+        foreach ($f in $wt) {
+            if (-not (Test-Path $f)) { continue }
+            try {
+                $raw = [IO.File]::ReadAllText($f)
+                if ($raw -match '"(warning\.multiLinePaste|multiLinePasteWarning)"') { continue }
+                $new = ([regex]'\{').Replace($raw, "{`r`n    `"warning.multiLinePaste`": false,", 1)
+                Copy-Item $f "$f.before-promptpad" -Force
+                [IO.File]::WriteAllText($f, $new, (New-Object Text.UTF8Encoding $false))
+                Write-Host "Turned off Windows Terminal's multi-line paste warning (backup: $f.before-promptpad)."
+                Write-Host "  It applies to every tab. Turn it back on in Terminal Settings > Interaction."
+            } catch {
+                Write-Host "Couldn't update $f, so pastes may still ask first: $($_.Exception.Message)"
+            }
+        }
+    }
+
     Write-Host "Installed promptpad $(& $target --version) to $dir"
     Write-Host "Start it with: promptpad   (or the short name: pp)"
 }
