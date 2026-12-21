@@ -106,6 +106,8 @@ struct Chat {
     dragging: bool,
     /// The rows of the last draw, to read a selection from.
     screen: Vec<String>,
+    /// How each of those rows is copied (rows past its end are copied as shown).
+    copy: Vec<CopyAs>,
     /// Scroll so the highlighted tool call shows, on the next draw.
     follow: bool,
     /// Requests from Claude waiting for the user, oldest first.
@@ -640,12 +642,15 @@ impl Chat {
     }
 
     /// The transcript lines, the line range of the highlighted tool call or
-    /// group, and the lines a click opens or closes.
-    fn transcript(&self, w: usize) -> (Vec<String>, Option<(usize, usize)>, Vec<(usize, Target)>) {
+    /// group, the lines a click opens or closes, and the lines copied other
+    /// than as shown.
+    #[allow(clippy::type_complexity)]
+    fn transcript(&self, w: usize) -> (Vec<String>, Option<(usize, usize)>, Vec<(usize, Target)>, Vec<(usize, CopyAs)>) {
         let w = w.max(20);
         let mut out: Vec<String> = vec![];
         let mut sel_lines = None;
         let mut hits = vec![];
+        let mut copy = vec![];
         let mut prev_tool = false;
         let spin = SPIN[(self.turn_start.elapsed().as_millis() / 100) as usize % SPIN.len()];
         let groups = self.groups();
@@ -685,14 +690,26 @@ impl Chat {
                     let lines = wrap_plain(t.trim_end(), w - 2);
                     let n = lines.len();
                     let shown = if n > MAX_YOU_LINES { MAX_YOU_LINES - 1 } else { n };
+                    // On a shaded band across the transcript, so what you asked stands out from the replies.
                     for (i, l) in lines.iter().take(shown).enumerate() {
-                        out.push(format!("{}{}", if i == 0 { cyan("› ") } else { "  ".into() }, bold(&hl(l))));
+                        copy.push((out.len(), CopyAs { cut: 2, ..CopyAs::default() }));
+                        out.push(band(&format!("{}{}", if i == 0 { bold(&cyan("› ")) } else { "  ".into() }, bold(&hl(l))), w));
                     }
-                    if n > shown { out.push(gray(&format!("  … {} more lines", n - shown))); }
+                    if n > shown { out.push(band(&gray(&format!("  … {} more lines", n - shown)), w)); }
                     for l in slash::cards(&slash::used_in(t, self.menu.cmds()), w - 2) { out.push(format!("  {l}")); }
                 }
                 Entry::Reply { text, .. } => {
-                    for l in md::reply_lines(text, w - 2) { out.push(format!("  {l}")); }
+                    for (l, kind) in md::reply_rows(text, w - 2) {
+                        // "  " leads every reply row, and "│ " a code row.
+                        let how = match kind {
+                            md::Row::Text => CopyAs { cut: 2, ..CopyAs::default() },
+                            md::Row::Fence => CopyAs { skip: true, ..CopyAs::default() },
+                            md::Row::Code => CopyAs { cut: 4, ..CopyAs::default() },
+                            md::Row::CodeCont => CopyAs { cut: 4, join: true, ..CopyAs::default() },
+                        };
+                        copy.push((out.len(), how));
+                        out.push(format!("  {l}"));
+                    }
                 }
                 Entry::Tool(t) => {
                     let at = idx - 1;
@@ -731,7 +748,7 @@ impl Chat {
                 out.push(format!("{} {}{}{}", cyan("›"), first, gray(&more), gray(tag)));
             }
         }
-        (out, sel_lines, hits)
+        (out, sel_lines, hits, copy)
     }
 
     /// A run of tool calls as one block: a header with what they were, then
@@ -904,7 +921,7 @@ impl Chat {
         let asking = !ask_lines.is_empty();
         let eh = if asking { ask_lines.len().saturating_sub(1).clamp(1, (h / 2).max(1)) } else { self.ed.lines.len().clamp(2, (h / 4).max(2)) };
         let room = h.saturating_sub(5 + eh).max(1);
-        let (lines, sel_lines, hits) = self.transcript(tw);
+        let (lines, sel_lines, hits, copy) = self.transcript(tw);
         let max_up = lines.len().saturating_sub(room);
         self.scroll_up = self.scroll_up.min(max_up);
         if let (true, Some((a, b))) = (self.follow, sel_lines) {
@@ -921,6 +938,8 @@ impl Chat {
         for l in &lines[start..end] { rows.push(l.clone()); }
         // Transcript line i is drawn on screen row 2 + i - start.
         self.hits = hits.into_iter().filter(|h| h.0 >= start && h.0 < end).map(|(l, t)| (2 + l - start, t)).collect();
+        self.copy = vec![CopyAs::default(); 2 + end - start];
+        for (l, how) in copy.into_iter().filter(|c| c.0 >= start && c.0 < end) { self.copy[2 + l - start] = how; }
         while rows.len() < 2 + room { rows.push(String::new()); }
         self.tk.area = None;
         if pw > 0 {
@@ -929,11 +948,15 @@ impl Chat {
             if pw == ww {
                 for (i, r) in rows.iter_mut().skip(2).take(room).enumerate() { *r = panel.get(i).cloned().unwrap_or_default(); }
                 self.hits.clear();
+                self.copy.clear();
             } else {
                 for (i, r) in rows.iter_mut().skip(2).take(room).enumerate() {
                     let right = panel.get(i).map(String::as_str).unwrap_or("");
                     *r = format!("{}{}{right}", fit(r, tw), gray(" │ "));
                 }
+                // A copy of the transcript stops where the panel starts.
+                self.copy.resize(2 + room, CopyAs::default());
+                for c in self.copy.iter_mut().skip(2) { c.width = tw; }
             }
             if tside { self.tk.area = Some((if pw == ww { 0 } else { tw + 3 }, 2, 2 + room)); }
         }
@@ -1369,21 +1392,63 @@ fn span(r: usize, s: (usize, usize), e: (usize, usize)) -> (usize, usize) {
     (if r == s.1 { s.0 } else { 0 }, if r == e.1 { e.0 } else { usize::MAX })
 }
 
-/// The text a selection covers on screen, trailing spaces dropped from each row.
-fn selected_text(rows: &[String], a: (usize, usize), b: (usize, usize)) -> String {
+/// How a screen row is copied: `skip` leaves it out (a code block's "┌ sql"
+/// and "└"), `cut` drops that many columns on the left (the reply indent, a
+/// code block's "│ " gutter, the "› " before your message), `join` glues it
+/// to the row above with no line break (a code line wrapped onto more rows),
+/// and `width`, when not 0, ends it there (the transcript, beside a panel).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct CopyAs { skip: bool, cut: usize, join: bool, width: usize }
+
+/// A message you sent, on a shaded band `w` columns wide. Colors inside that
+/// end with a full reset (or a background reset, as a chip does) get the band back.
+fn band(s: &str, w: usize) -> String {
+    const BG: &str = "\x1b[48;5;237m";
+    let pad = w.saturating_sub(vlen(s));
+    let mut out = String::from(BG);
+    let mut rest = s;
+    while let Some(i) = rest.find("\x1b[") {
+        let Some(j) = rest[i + 2..].find('m') else { break };
+        let params = &rest[i + 2..i + 2 + j];
+        out.push_str(&rest[..i + 3 + j]);
+        // "\x1b[m", "\x1b[0m" and anything with 49 ("\x1b[39;49m") drop the background.
+        if params.is_empty() || params.split(';').any(|p| p == "0" || p == "49") { out.push_str(BG); }
+        rest = &rest[i + 3 + j..];
+    }
+    out.push_str(rest);
+    format!("{out}{}\x1b[49m", " ".repeat(pad))
+}
+
+/// The text a selection covers on screen, each row copied as `copy` says
+/// (rows past its end as shown), trailing spaces dropped from each line.
+fn selected_text(rows: &[String], copy: &[CopyAs], a: (usize, usize), b: (usize, usize)) -> String {
     let (s, e) = ordered(a, b);
-    let mut out = vec![];
+    // Started in the panel beside the transcript: copied as shown.
+    let in_panel = copy.get(s.1).is_some_and(|c| c.width > 0 && s.0 >= c.width);
+    let mut parts: Vec<(String, bool)> = vec![];
     for r in s.1..=e.1.min(rows.len().saturating_sub(1)) {
+        let how = if in_panel { CopyAs::default() } else { copy.get(r).copied().unwrap_or_default() };
+        if how.skip { continue; }
         let (from, to) = span(r, s, e);
+        let from = from.max(how.cut);
+        let to = if how.width > 0 { to.min(how.width - 1) } else { to };
         let mut col = 0;
         let mut line = String::new();
         for ch in strip(&rows[r]).chars() {
             if col >= from && col <= to { line.push(ch); }
             col += cw(ch);
         }
-        out.push(line.trim_end().to_string());
+        parts.push((line, how.join && !parts.is_empty()));
     }
-    out.join("\n")
+    let mut out = String::new();
+    for i in 0..parts.len() {
+        let (line, join) = &parts[i];
+        if i > 0 && !join { out.push('\n'); }
+        // A row continued below keeps its trailing spaces: they are part of the line.
+        let continued = parts.get(i + 1).is_some_and(|p| p.1);
+        out.push_str(if continued { line } else { line.trim_end() });
+    }
+    out
 }
 
 /// Show the selection in reverse video. Selected rows lose their colors while
@@ -1486,7 +1551,7 @@ impl App {
             agent, dir, place,
             session: None, run: None, eof: false, got_done: false, thinking: false, blocked: false,
             turn_start: Instant::now(), entries: vec![], stderr: vec![], ed: Editor::new(""),
-            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
+            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], copy: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
             rec: Some(rec),
         }
     }
@@ -1571,7 +1636,7 @@ impl App {
                             Some((a, _)) if a != (x as usize, y as usize) => {
                                 let b = (x as usize, y as usize);
                                 c.drag = Some((a, b));
-                                let text = selected_text(&c.screen, a, b);
+                                let text = selected_text(&c.screen, &c.copy, a, b);
                                 if text.trim().is_empty() { c.drag = None; }
                                 else {
                                     let n = text.chars().count();
@@ -1712,7 +1777,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None, tk: TaskPane::default(),
+            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], copy: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None, tk: TaskPane::default(),
         }
     }
 
@@ -2084,13 +2149,63 @@ mod tests {
     #[test]
     fn selecting_reads_what_is_on_screen() {
         let rows = vec!["\x1b[1m  hello world\x1b[22m   ".to_string(), "  second line".into(), "  third".into()];
-        assert_eq!(selected_text(&rows, (2, 0), (6, 0)), "hello");
-        assert_eq!(selected_text(&rows, (8, 0), (7, 1)), "world\n  second", "from the start column to the end column, both included");
-        assert_eq!(selected_text(&rows, (7, 1), (8, 0)), "world\n  second", "dragging upwards selects the same");
+        assert_eq!(selected_text(&rows, &[], (2, 0), (6, 0)), "hello");
+        assert_eq!(selected_text(&rows, &[], (8, 0), (7, 1)), "world\n  second", "from the start column to the end column, both included");
+        assert_eq!(selected_text(&rows, &[], (7, 1), (8, 0)), "world\n  second", "dragging upwards selects the same");
         let mut shown = rows.clone();
         highlight(&mut shown, (2, 0), (6, 0));
         assert_eq!(shown[0], "  \x1b[7mhello\x1b[27m world   ");
         assert_eq!(shown[1], rows[1], "rows outside are untouched");
+    }
+
+    /// The transcript at width `w` as screen rows, each with how it is copied.
+    fn copy_view(c: &Chat, w: usize) -> (Vec<String>, Vec<CopyAs>) {
+        let (rows, _, _, tags) = c.transcript(w);
+        let mut copy = vec![CopyAs::default(); rows.len()];
+        for (l, how) in tags { copy[l] = how; }
+        (rows, copy)
+    }
+
+    #[test]
+    fn copying_a_code_block_gives_back_the_code() {
+        let mut c = chat();
+        let sql = "UPDATE permissions\nSET sort = 6\nWHERE id = '521f700f-fd2a-11f1-a7e6-005056855168';";
+        c.entries.push(Entry::Reply { text: format!("Run this:\n\n```sql\n{sql}\n```\nThen check."), live: false });
+        let (rows, copy) = copy_view(&c, 40);
+        assert!(rows.iter().any(|r| strip(r).starts_with("  │ WHERE id = '521f")), "the long line wraps: {rows:?}");
+        let last = rows.len() - 1;
+        // Drag over the whole reply, gutter and fences included.
+        let all = selected_text(&rows, &copy, (0, 0), (200, last));
+        assert_eq!(all, format!("Run this:\n\n{sql}\nThen check."), "no ┌ sql, └ or │, and the wrapped line is whole again");
+        // Just the code rows.
+        let first_code = rows.iter().position(|r| strip(r).contains("UPDATE")).unwrap();
+        let last_code = rows.iter().rposition(|r| strip(r).starts_with("  │ ")).unwrap();
+        assert_eq!(selected_text(&rows, &copy, (0, first_code), (200, last_code)), sql);
+        // Text beside a panel stops where the panel starts.
+        let mut boxed: Vec<String> = rows.iter().map(|r| format!("{}{}panel text", fit(r, 40), gray(" │ "))).collect();
+        let narrow: Vec<CopyAs> = copy.iter().map(|h| CopyAs { width: 40, ..*h }).collect();
+        assert_eq!(selected_text(&boxed, &narrow, (0, first_code), (200, last_code)), sql);
+        boxed[0] = format!("{}{}panel text", fit(&rows[0], 40), gray(" │ "));
+        assert_eq!(selected_text(&boxed, &narrow, (43, 0), (52, 0)), "panel text", "a drag that starts in the panel copies the panel");
+    }
+
+    #[test]
+    fn your_messages_stand_out() {
+        let mut c = chat();
+        c.entries.push(Entry::You("fix the login page".into()));
+        c.entries.push(Entry::Reply { text: "Done.".into(), live: false });
+        let (rows, copy) = copy_view(&c, 40);
+        assert!(rows[0].contains("\x1b[48;5;237m"), "a shaded band: {:?}", rows[0]);
+        assert_eq!(vlen(&rows[0]), 40, "across the whole transcript");
+        assert!(!rows[2].contains("\x1b[48;5;237m"), "replies are not shaded");
+        assert_eq!(selected_text(&rows, &copy, (0, 0), (200, 0)), "fix the login page", "copied without the › marker");
+    }
+
+    #[test]
+    fn the_band_survives_a_chip() {
+        let b = band(&format!("use {} now", crate::style::chip("/x")), 20);
+        assert!(b.contains("\x1b[39;49m\x1b[48;5;237m"), "after the chip the band comes back: {b:?}");
+        assert_eq!(vlen(&b), 20);
     }
 
     #[test]

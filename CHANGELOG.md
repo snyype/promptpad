@@ -2,6 +2,14 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.3] - 2026-12-21
+
+### Fixed
+- Copying a code block from a reply with the mouse gives back just the code. The `┌ sql` and `└` lines and the `│ ` down the left side are left out, and a long line that was wrapped on screen comes back as one line, so a query or command pastes and runs as it was written. Copied reply text also loses the two-space indent, and a drag over the transcript no longer picks up the panel beside it.
+
+### Changed
+- Your messages stand out in a chat: each sits on a shaded band across the transcript, with the `›` in bold cyan, so it is easy to find what you asked among the replies. Copying one leaves out the `›`.
+
 ## [1.9.2] - 2026-12-21
 
 ### Fixed

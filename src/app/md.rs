@@ -39,10 +39,17 @@ fn reply_lines_plain(text: &str, w: usize, first: &str, rest: &str) -> Vec<Strin
     wrap_plain(text, w.saturating_sub(lead).max(8)).iter().enumerate().map(|(i, l)| format!("{}{}", if i == 0 { first } else { rest }, gray(l))).collect()
 }
 
-/// A reply as styled lines, each at most `w` columns wide.
-pub fn reply_lines(text: &str, w: usize) -> Vec<String> {
+/// What a reply row holds, so a mouse copy can give back what was written:
+/// a code block's "┌ lang" and "└" rows are left out, its "│ " gutter is
+/// dropped, and a code line wrapped onto more rows comes back as one line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Row { Text, Fence, Code, CodeCont }
+
+/// A reply as styled lines, each at most `w` columns wide, with what each holds.
+pub fn reply_rows(text: &str, w: usize) -> Vec<(String, Row)> {
     let lines: Vec<&str> = text.trim_end().split('\n').collect();
     let mut out = vec![];
+    let mut kinds = vec![];
     let mut code = false;
     let mut i = 0;
     while i < lines.len() {
@@ -52,11 +59,17 @@ pub fn reply_lines(text: &str, w: usize) -> Vec<String> {
             code = !code;
             let lang = t.trim_start_matches('`').trim();
             out.push(gray(&if code && !lang.is_empty() { format!("┌ {lang}") } else if code { "┌".to_string() } else { "└".to_string() }));
+            kinds.resize(out.len() - 1, Row::Text);
+            kinds.push(Row::Fence);
             i += 1;
             continue;
         }
         if code {
-            for l in wrap_plain(raw, w.saturating_sub(2)) { out.push(format!("{}{}", gray("│ "), cyan(&l))); }
+            for (j, l) in wrap_plain(raw, w.saturating_sub(2)).into_iter().enumerate() {
+                out.push(format!("{}{}", gray("│ "), cyan(&l)));
+                kinds.resize(out.len() - 1, Row::Text);
+                kinds.push(if j == 0 { Row::Code } else { Row::CodeCont });
+            }
             i += 1;
             continue;
         }
@@ -91,13 +104,16 @@ pub fn reply_lines(text: &str, w: usize) -> Vec<String> {
         }
     }
     // A reply still streaming in may stop inside a code block: nothing to close yet.
-    out
+    kinds.resize(out.len(), Row::Text);
+    out.into_iter().zip(kinds).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::style::{strip, vlen};
+
+    fn reply_lines(t: &str, w: usize) -> Vec<String> { reply_rows(t, w).into_iter().map(|(l, _)| l).collect() }
 
     fn show(t: &str, w: usize) -> Vec<String> { reply_lines(t, w).iter().map(|l| strip(l)).collect() }
 
@@ -133,5 +149,11 @@ mod tests {
     fn code_blocks_are_kept_as_written() {
         let src = "```rust\nlet **x** = 1;\n```";
         assert_eq!(show(src, 60), vec!["┌ rust", "│ let **x** = 1;", "└"]);
+    }
+
+    #[test]
+    fn rows_say_what_they_hold() {
+        let kinds: Vec<Row> = reply_rows("Run:\n```sql\nSELECT 1234567890;\n```\ndone", 12).into_iter().map(|(_, k)| k).collect();
+        assert_eq!(kinds, vec![Row::Text, Row::Fence, Row::Code, Row::CodeCont, Row::Fence, Row::Text], "a long code line wraps onto a second row");
     }
 }
