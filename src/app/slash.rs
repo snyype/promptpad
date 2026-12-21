@@ -41,9 +41,10 @@ impl Cmd {
 /// promptpad's commands in the main editor.
 pub(super) const MAIN: &[(&str, &str)] = &[
     ("sessions", "past sessions and their prompts"),
-    ("resume", "reopen a chat you had inside promptpad"),
+    ("threads", "this project's or stack's threads; pick one to reopen"),
+    ("resume", "reopen any chat you had inside promptpad"),
     ("subagents", "pick a subagent for the agent to use"),
-    ("projects", "projects, stacks and skills"),
+    ("projects", "projects, stacks, threads and skills"),
     ("promptlates", "pick, write or edit promptlates"),
     ("agents", "set up and log in to agents"),
     ("settings", "agent, mode, access, promptlate"),
@@ -54,6 +55,7 @@ pub(super) const MAIN: &[(&str, &str)] = &[
 /// promptpad's commands during a chat.
 pub(super) const CHAT: &[(&str, &str)] = &[
     ("clear", "clear the screen and start a fresh conversation"),
+    ("threads", "switch to another thread here, or start a new one"),
     ("tasks", "this project's tasks (F4); /tasks [ ] Add a login page adds one"),
     ("subagents", "pick a subagent for the agent to use"),
     ("access", "what the agent may do: read, edits or full"),
@@ -322,10 +324,10 @@ mod tests {
         assert_eq!(split("hello"), None);
         let all = ours(CHAT);
         let m: Vec<&str> = matching(&all, "e").iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(m, ["exit", "clear", "subagents", "access", "help"], "prefix matches first");
+        assert_eq!(m, ["exit", "clear", "threads", "subagents", "access", "help"], "prefix matches first");
         let mut menu = Menu::default();
         menu.load("k".into(), || { let mut v = ours(CHAT); v.push(Cmd { name: "review".into(), desc: "Review".into(), src: Src::Agent("Claude Code".into()) }); v });
-        let ed = Editor::new("/");
+        let ed = Editor::new("/r");
         let rows = menu.rows(&ed, 100).join("\n");
         assert!(rows.contains("✦ promptpad") && rows.contains("● Claude Code"), "{rows}");
     }

@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "promptpad"
-version = "1.9.3"
+version = "1.10.0"
 dependencies = [
  "crossterm",
  "parking_lot_core",

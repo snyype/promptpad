@@ -305,3 +305,9 @@ mod tests {
         assert!(hl("{{prompt}}").contains("\x1b[33m"));
     }
 }
+
+/// A removed line of a diff: red on a dark red band as wide as `w`.
+pub fn diff_del(s: &str, w: usize) -> String { format!("\x1b[91;48;5;52m{}\x1b[39;49m", pad(s, w)) }
+/// An added line of a diff: green on a dark green band as wide as `w`.
+pub fn diff_add(s: &str, w: usize) -> String { format!("\x1b[92;48;5;22m{}\x1b[39;49m", pad(s, w)) }
+fn pad(s: &str, w: usize) -> String { let n = vlen(s); if n >= w { s.to_string() } else { format!("{s}{}", " ".repeat(w - n)) } }

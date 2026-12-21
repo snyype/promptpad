@@ -111,6 +111,8 @@ pub fn build_args(a: &Agent, prompt: &str, access: Access, session: Option<&str>
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Ev {
+    /// Claude plan usage, from a rate_limit_event.
+    Usage(crate::usage::Usage),
     /// The conversation id to resume with.
     Session(String),
     /// The commands, skills and subagents the agent says it has.
@@ -293,14 +295,52 @@ pub fn clip(s: &str, max_lines: usize) -> String {
     out
 }
 
+/// A line diff of an edit: "- " for removed lines, "+ " for added ones and
+/// "  " for unchanged ones. Every changed line shows, with 3 unchanged lines above
+/// and below it; the rest of an unchanged run is folded. Very large edits fall back to all old lines, then all new ones.
+pub fn line_diff(old: &str, new: &str) -> Vec<String> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    if a.len() * b.len() > 250_000 {
+        return a.iter().map(|l| format!("- {l}")).chain(b.iter().map(|l| format!("+ {l}"))).collect();
+    }
+    // Longest common subsequence, from the end.
+    let (n, m) = (a.len(), b.len());
+    let mut t = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            t[i * (m + 1) + j] = if a[i] == b[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut v) = (0, 0, Vec::new());
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] { v.push(format!("  {}", a[i])); i += 1; j += 1; }
+        else if i < n && (j == m || t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1]) { v.push(format!("- {}", a[i])); i += 1; }
+        else { v.push(format!("+ {}", b[j])); j += 1; }
+    }
+    // Fold long unchanged runs.
+    const CTX: usize = 3;
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < v.len() {
+        if !v[k].starts_with("  ") { out.push(v[k].clone()); k += 1; continue; }
+        let end = (k..v.len()).find(|&x| !v[x].starts_with("  ")).unwrap_or(v.len());
+        let (head, tail) = (if k == 0 { 0 } else { CTX }, if end == v.len() { 0 } else { CTX });
+        if end - k > head + tail + 1 {
+            out.extend(v[k..k + head].iter().cloned());
+            out.push(format!("  ⋯ {} unchanged lines", end - k - head - tail));
+            out.extend(v[end - tail..end].iter().cloned());
+        } else {
+            out.extend(v[k..end].iter().cloned());
+        }
+        k = end;
+    }
+    out
+}
+
 /// The full input of a tool call, readable: the command, the edit as -/+ lines, and so on.
 pub fn tool_input(name: &str, input: &Value) -> String {
     let s = |k: &str| str_of(input, k).to_string();
-    let diff = |old: &str, new: &str| {
-        let mut v: Vec<String> = old.lines().map(|l| format!("- {l}")).collect();
-        v.extend(new.lines().map(|l| format!("+ {l}")));
-        v.join("\n")
-    };
+    let diff = |old: &str, new: &str| line_diff(old, new).join("\n");
     let body = match name {
         "Bash" | "PowerShell" | "shell" => s("command"),
         "Read" => {
@@ -422,6 +462,9 @@ pub fn parse_claude(line: &str) -> Vec<Ev> {
         "system" if str_of(&j, "subtype") == "task_progress" => {
             let (id, note) = (str_of(&j, "tool_use_id"), str_of(&j, "description"));
             if !id.is_empty() && !note.is_empty() { out.push(Ev::Progress { id: id.into(), note: first_line(note, 80) }); }
+        }
+        "rate_limit_event" => {
+            if let Some(u) = crate::usage::Usage::from_info(&j["rate_limit_info"]) { out.push(Ev::Usage(u)); }
         }
         "control_request" if str_of(&j["request"], "subtype") == "can_use_tool" => {
             let r = &j["request"];
@@ -938,6 +981,18 @@ mod tests {
         assert!(parse_claude(words).is_empty(), "a subagent's words are not the main reply");
         let delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}},"parent_tool_use_id":"toolu_A"}"#;
         assert!(parse_claude(delta).is_empty());
+    }
+
+    #[test]
+    fn edits_show_as_a_real_diff() {
+        let old = "a\nb\nc\nd\ne\nf\ng\nh";
+        let new = "a\nb\nC\nd\ne\nf\ng\nh\ni";
+        assert_eq!(line_diff(old, new), ["  a", "  b", "- c", "+ C", "  d", "  e", "  f", "  g", "  h", "+ i"], "a short unchanged run stays whole");
+        let long: String = (1..=20).map(|i| format!("{i}\n")).collect();
+        let changed = long.replacen("10\n", "ten\n", 1);
+        assert_eq!(line_diff(&long, &changed), ["  ⋯ 6 unchanged lines", "  7", "  8", "  9", "- 10", "+ ten", "  11", "  12", "  13", "  ⋯ 7 unchanged lines"], "3 lines above and below a change");
+        assert_eq!(line_diff("x", "y"), ["- x", "+ y"]);
+        assert_eq!(line_diff("", "new"), ["+ new"]);
     }
 
     #[test]

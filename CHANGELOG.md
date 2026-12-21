@@ -2,6 +2,20 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.10.0] - 2026-12-21
+
+### Added
+- A usage bar shows how much of your Claude plan's 5-hour and weekly limits you've used, with when each resets. It sits at the bottom of the editor and in the chat footer, updates with every Claude reply, and can be turned off in Settings (Ctrl+O).
+- Settings has an "Each start" choice. By default every promptpad start begins with no promptlate and full access; pick "keep last choices" to start where you left off.
+- Every conversation inside promptpad is now kept as a thread, filed under the project, stack or folder it ran in. Picking a project or stack in Ctrl+P opens its latest thread (u picks it for a new prompt instead), h lists its threads with their last messages, and a new Threads tab lists every thread with its title, when it was last updated and the project or stack it belongs to. In a chat, /threads switches to another thread of the same project or stack, or starts a new one. In the editor, /threads lists the threads of the project or stack you're in. promptpad keeps its own copy of each conversation, so you can read it again even with agents that don't remember past chats. The Projects and Stacks tabs show how many threads each has.
+
+### Changed
+- Stacks now hold several folders. A stack is a group of apps that work together, such as a UI, APIs and microservices, each in its own folder with a role. Picking one lets the agent work in all of the folders, and every prompt starts by telling the agent what each app is and how they connect (web calls the API, the APIs call each other, and so on). You can write the connections yourself with c. Your existing stacks are moved over: each project's stacks become one stack with those folders.
+- Edits in a chat show as a real diff: removed lines on a red band, added lines on a green band, and 3 unchanged lines in gray above and below each change; the rest of an unchanged stretch is folded. Every added or removed line shows. File changes now start open and stand on their own line, so you see the diff without clicking; other tool calls (shell commands, searches, reads) stay collapsed and grouped.
+- The / command list in the editor opens at the bottom, above the key hints, instead of over your text. promptpad's own commands, like /sessions, /threads or /tasks [ ] text, run when you press Enter, even with the list closed. They never go to the agent, and Ctrl+S isn't needed.
+- New installs start with no promptlate and full access.
+- promptpad starts with no stack each time, and the Stacks tab has a "No stack" row to go back to none.
+
 ## [1.9.3] - 2026-12-21
 
 ### Fixed

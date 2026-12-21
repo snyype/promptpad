@@ -120,6 +120,9 @@ struct Chat {
     /// This chat as `promptpad --resume` lists it. Saved once the agent names the
     /// conversation; None keeps it off the list.
     rec: Option<store::ChatRecord>,
+    /// Claude plan usage for the footer, when the usage bar is on.
+    usage: Option<crate::usage::Usage>,
+    usage_bar: bool,
 }
 
 const MAX_YOU_LINES: usize = 8;
@@ -152,8 +155,8 @@ impl Chat {
             if r.title.is_empty() { r.title = store::chat_title(&text); }
             r.messages += 1;
             r.updated = store::now_ms();
-            if !r.session.is_empty() { store::remember_chat(r, None); }
         }
+        self.save_thread();
     }
 
     /// The agent named the conversation: remember it for `promptpad --resume`.
@@ -216,10 +219,10 @@ impl Chat {
     }
 
     /// Runs of tool calls drawn as one group: (first, end) entry ranges with
-    /// at least two top-level calls. A skill always stands on its own line,
-    /// so it never hides inside a group.
+    /// at least two top-level calls. A skill or a file change always stands on its
+    /// own line, so it never hides inside a group, and its diff can show.
     fn groups(&self) -> Vec<(usize, usize)> {
-        let groupable = |e: &Entry| matches!(e, Entry::Tool(t) if t.kind != Kind::Skill);
+        let groupable = |e: &Entry| matches!(e, Entry::Tool(t) if !matches!(t.kind, Kind::Skill | Kind::Edit));
         let mut out = vec![];
         let mut i = 0;
         while i < self.entries.len() {
@@ -493,7 +496,7 @@ impl Chat {
                 self.thinking = false;
                 if self.tool_mut(&id).is_some() { return; }
                 let slot = parent.as_deref().and_then(|p| self.child_slot(p));
-                let e = Entry::Tool(Tool { id, label, kind, input, output: String::new(), state: ToolState::Running, parent, now: String::new(), open: false, background: false, started: Instant::now(), took: None, out_file: None });
+                let e = Entry::Tool(Tool { id, label, kind, input, output: String::new(), state: ToolState::Running, parent, now: String::new(), open: kind == Kind::Edit, background: false, started: Instant::now(), took: None, out_file: None });
                 match slot {
                     Some(i) => {
                         self.entries.insert(i, e);
@@ -554,7 +557,9 @@ impl Chat {
                     s.push_str(" · something was blocked: Ctrl+O to allow more, then Ctrl+S to retry");
                 }
                 self.entries.push(Entry::Note(s));
+                self.save_thread();
             }
+            Ev::Usage(u) => { crate::usage::save(&u); self.usage = Some(u); }
             Ev::Stderr(l) => {
                 self.stderr.push(l);
                 if self.stderr.len() > 40 { self.stderr.remove(0); }
@@ -632,6 +637,7 @@ impl Chat {
         self.close_live();
         self.thinking = false;
         self.entries.push(Entry::Note("Stopped. Your next message continues the conversation.".into()));
+        self.save_thread();
         // Queued messages aren't sent after a stop: they go back in the box to send or change.
         if !self.queue.is_empty() {
             let mut parts: Vec<String> = self.queue.drain(..).map(|q| q.typed).collect();
@@ -1023,7 +1029,7 @@ impl Chat {
             v.push(("Esc", "back to promptpad"));
             v
         };
-        let sid = self.session.as_deref().map(|s| gray(&format!("session {}", s.chars().take(8).collect::<String>()))).unwrap_or_default();
+        let sid = if self.usage_bar && self.agent.kind == "claude" { crate::usage::compact(self.usage.as_ref()) } else { self.session.as_deref().map(|s| gray(&format!("session {}", s.chars().take(8).collect::<String>()))).unwrap_or_default() };
         rows.extend(footer(&st, ww, &hints, &sid));
         let cursor = if self.tk.focus { None } else { Some((2 + v.cx, top + v.cy)) };
         Screen { rows, cursor }
@@ -1084,6 +1090,8 @@ impl Chat {
     /// /clear: a fresh conversation and an empty screen. The old one stays
     /// reachable through promptpad --resume.
     fn clear(&mut self) {
+        // The old conversation stays readable in its thread.
+        self.save_thread();
         self.session = None;
         self.blocked = false;
         self.thinking = false;
@@ -1094,7 +1102,7 @@ impl Chat {
         // The next message starts a chat of its own in promptpad --resume.
         if let Some(r) = self.rec.as_mut() {
             let now = store::now_ms();
-            *r = store::ChatRecord { session: String::new(), title: String::new(), created: now, updated: now, messages: 0, ..r.clone() };
+            *r = store::ChatRecord { session: String::new(), thread: String::new(), title: String::new(), created: now, updated: now, messages: 0, ..r.clone() };
         }
         self.entries.push(Entry::Note("Fresh conversation. The agent starts with nothing from before.".into()));
     }
@@ -1149,8 +1157,9 @@ impl Chat {
                 for l in wrap_plain(raw, tw).into_iter().take(3) {
                     out.push(match a.tool.as_str() {
                         "Bash" | "PowerShell" if i == 0 => format!("  {} {}", gray("$"), bold(&l)),
-                        _ if raw.starts_with("- ") => format!("  {}", red(&l)),
-                        _ if raw.starts_with("+ ") => format!("  {}", green(&l)),
+                        _ if raw.starts_with("- ") => format!("  {}", diff_del(&l, tw)),
+                        _ if raw.starts_with("+ ") => format!("  {}", diff_add(&l, tw)),
+                        _ if i > 0 && raw.starts_with("  ") => format!("  {}", gray(&l)),
                         _ if i == 0 => format!("  {}", bold(&l)),
                         _ => format!("  {l}"),
                     });
@@ -1307,8 +1316,9 @@ fn tool_lines(t: &Tool, on: bool, w: usize, spin: char) -> Vec<String> {
     for (i, raw) in t.input.lines().enumerate() {
         for l in wrap_plain(raw, tw) {
             push(match t.kind {
-                Kind::Edit if raw.starts_with("- ") => red(&l),
-                Kind::Edit if raw.starts_with("+ ") => green(&l),
+                Kind::Edit if raw.starts_with("- ") => diff_del(&l, tw),
+                Kind::Edit if raw.starts_with("+ ") => diff_add(&l, tw),
+                Kind::Edit if i > 0 && raw.starts_with("  ") => gray(&l),
                 Kind::Shell => if i == 0 { format!("{} {}", gray("$"), bold(&l)) } else { format!("  {l}") },
                 _ if i == 0 => bold(&l),
                 _ => l,
@@ -1490,6 +1500,24 @@ impl App {
     fn chat_command(&mut self, c: &mut Chat, name: &str, args: &str) -> io::Result<bool> {
         match name {
             "exit" => return Ok(true),
+            "threads" => {
+                if c.running() { c.say("Still working. Esc stops it first.", true); return Ok(false); }
+                let of = match c.rec.as_ref() {
+                    Some(r) if r.stack.is_some() => more::Threads::Stack(r.stack.clone().unwrap_or_default(), c.place.clone()),
+                    Some(r) if r.project.is_some() => more::Threads::Project(r.project.clone().unwrap_or_default(), c.place.clone()),
+                    _ => more::Threads::Folder(c.dir.clone()),
+                };
+                match self.pick_thread(of, true)? {
+                    None => {}
+                    Some(more::ThreadPick::New) => { c.clear(); c.say("New thread. The one before is in /threads.", false); }
+                    Some(more::ThreadPick::Open(rec)) => {
+                        let Some(agent) = self.db.agents.iter().find(|a| a.id == rec.agent).cloned() else { c.say(format!("The agent \"{}\" isn't set up anymore.", rec.agent), true); return Ok(false) };
+                        if !is_dir(&rec.dir) { c.say(format!("That thread's folder doesn't exist anymore: {}", rec.dir), true); return Ok(false); }
+                        c.save_thread();
+                        *c = self.resumed(agent, rec);
+                    }
+                }
+            }
             "clear" => {
                 if c.running() { c.say("Still working. Esc stops it first.", true); return Ok(false); }
                 c.clear();
@@ -1527,7 +1555,7 @@ impl App {
                 }
             }
             "help" => {
-                let mut lines = vec!["promptpad commands: /clear clears the screen and starts a fresh conversation, /tasks shows this project's tasks (/tasks [ ] text adds one), /subagents picks a subagent, /access read|edits|full, /exit goes back.".to_string()];
+                let mut lines = vec!["promptpad commands: /clear clears the screen and starts a fresh conversation, /threads switches to another thread, /tasks shows this project's tasks (/tasks [ ] text adds one), /subagents picks a subagent, /access read|edits|full, /exit goes back.".to_string()];
                 let theirs = slash::agent_commands(&c.agent, Path::new(&c.dir));
                 if theirs.is_empty() {
                     lines.push(format!("{} has no custom commands here.", c.agent.label));
@@ -1553,6 +1581,7 @@ impl App {
             turn_start: Instant::now(), entries: vec![], stderr: vec![], ed: Editor::new(""),
             scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], copy: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
             rec: Some(rec),
+            usage: crate::usage::load(), usage_bar: self.cfg.usage_bar,
         }
     }
 
@@ -1562,7 +1591,7 @@ impl App {
         let now = store::now_ms();
         let rec = store::ChatRecord {
             agent: agent.id.clone(), session: String::new(), dir: dir.clone(), place: place.clone(), project: proj.clone(), stack: stk.clone(),
-            title: store::chat_title(title), created: now, updated: now, messages: 0,
+            title: store::chat_title(title), created: now, updated: now, messages: 0, thread: String::new(),
         };
         let mut c = self.new_chat(agent, dir, place, rec);
         c.send(first);
@@ -1573,21 +1602,30 @@ impl App {
     /// the transcript and nothing is sent until the user writes a message.
     pub(super) fn resume_chat(&mut self, agent: Agent, rec: store::ChatRecord) -> io::Result<()> {
         let (proj, stk) = (rec.project.clone(), rec.stack.clone());
+        let c = self.resumed(agent, rec);
+        self.run_chat(c, proj, stk)
+    }
+
+    /// A saved thread, ready to carry on.
+    fn resumed(&self, agent: Agent, rec: store::ChatRecord) -> Chat {
         let place = if rec.place.is_empty() { short_path(&rec.dir, 40) } else { rec.place.clone() };
         let mut c = self.new_chat(agent, rec.dir.clone(), place, rec.clone());
-        c.session = Some(rec.session.clone());
+        c.session = Some(rec.session.clone()).filter(|s| !s.is_empty());
         let saved = match session::flavor(&c.agent) {
             session::Flavor::Claude => session::find_claude_transcript(&slash::claude_home(&c.agent), &rec.session).and_then(|p| std::fs::read_to_string(p).ok()),
             _ => None,
         };
         match saved {
             Some(s) => c.replay_claude(&s),
+            None if c.load_thread(&rec.thread) => {
+                if c.session.is_none() { c.entries.push(Entry::Note(format!("{} doesn't remember this conversation, so your next message starts it afresh. The earlier messages above are promptpad's copy.", c.agent.label))); }
+            }
             None => c.entries.push(Entry::Note(format!("The earlier messages of this conversation can't be shown here, but {} remembers them.", c.agent.label))),
         }
         let when = store::ago(rec.updated);
         c.tk.scanned = c.entries.len() + 1;
         c.entries.push(Entry::Note(format!("── reopened \"{}\" (last message {when}). Write below and Ctrl+S carries on the conversation ──", rec.title)));
-        self.run_chat(c, proj, stk)
+        c
     }
 
     fn run_chat(&mut self, mut c: Chat, proj: Option<String>, stk: Option<String>) -> io::Result<()> {
@@ -1691,6 +1729,18 @@ impl App {
                     if let slash::Pick::Run(cmd) = p { if self.chat_command(&mut c, &cmd.name, "")? { break 'chat; } }
                     continue;
                 }
+                // Enter runs a promptpad command typed out on its own, like /threads or
+                // /tasks [ ] text: it never goes to the agent.
+                if k.k == K::Enter && !k.ctrl && !k.alt && !c.tk.focus && c.asking().is_none() {
+                    let text = c.ed.text();
+                    if !text.trim().contains('\n') {
+                        if let Some((name, args)) = slash::own(slash::CHAT, &text) {
+                            c.ed.set_text("");
+                            if self.chat_command(&mut c, &name, &args)? { break 'chat; }
+                            continue;
+                        }
+                    }
+                }
                 match &k.k {
                     K::Esc => {
                         if c.running() { c.stop(); } else { break 'chat; }
@@ -1750,8 +1800,9 @@ impl App {
             }
         }
         term::mouse(false);
+        c.save_thread();
         let turns = c.sent;
-        let again = if c.rec.as_ref().is_some_and(|r| !r.session.is_empty()) { " /resume reopens this chat." } else { " Ctrl+R shows history." };
+        let again = if c.rec.as_ref().is_some_and(|r| !r.thread.is_empty()) { " /resume reopens this chat, and it's in its project's or stack's threads (Ctrl+P, h)." } else { " Ctrl+R shows history." };
         self.set_status(format!("Back from {} ({turns} message{}).{again}", c.agent.label, if turns == 1 { "" } else { "s" }), false);
         Ok(())
     }
@@ -1777,7 +1828,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], copy: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None, tk: TaskPane::default(),
+            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], copy: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None, tk: TaskPane::default(), usage: None, usage_bar: false,
         }
     }
 
@@ -1806,6 +1857,40 @@ mod tests {
         c.settle();
         assert_eq!(state_of(&c, "read"), "stopped", "nothing spins after the agent ends");
         assert_eq!(state_of(&c, "agent"), "ok: done");
+    }
+
+    #[test]
+    fn file_changes_show_open_and_alone() {
+        let mut c = chat();
+        let tool = |id: &str, kind| Ev::Tool { id: id.into(), label: id.into(), kind, input: "f\n- a\n+ b".into(), parent: None };
+        c.apply(tool("grep", Kind::Search));
+        c.apply(tool("edit", Kind::Edit));
+        c.apply(tool("bash", Kind::Shell));
+        c.apply(tool("git", Kind::Shell));
+        let open = |id: &str| c.entries.iter().any(|e| matches!(e, Entry::Tool(t) if t.id == id && t.open));
+        assert!(open("edit") && !open("grep") && !open("bash"), "only the file change starts open");
+        assert_eq!(c.groups(), [(2, 4)], "the edit splits the run; only bash and git group");
+        let mut c2 = chat();
+        c2.apply(Ev::Tool { id: "w".into(), label: "Write big.rs".into(), kind: Kind::Edit, input: (0..100).map(|i| format!("+ line {i}")).collect::<Vec<_>>().join("\n"), parent: None });
+        let Some(Entry::Tool(big)) = c2.entries.first() else { panic!() };
+        let rows: Vec<String> = tool_lines(big, false, 80, ' ').iter().map(|l| strip(l)).collect();
+        assert!(rows.iter().any(|l| l.contains("+ line 99")) && rows.iter().filter(|l| l.contains("+ line")).count() == 100, "every added line shows");
+    }
+
+    #[test]
+    fn threads_round_trip() {
+        let mut c = chat();
+        c.entries.push(Entry::You("fix the login".into()));
+        c.apply(Ev::Tool { id: "t1".into(), label: "Edit auth.rs".into(), kind: Kind::Edit, input: "auth.rs\n- a\n+ b".into(), parent: None });
+        c.apply(Ev::ToolDone { id: "t1".into(), ok: true, note: String::new(), output: "ok".into() });
+        c.apply(Ev::Text("Fixed it.".into()));
+        c.close_live();
+        let saved = thread_lines(&c.entries);
+        let back = thread_entries(&saved);
+        assert_eq!(thread_lines(&back), saved, "what is read back saves the same");
+        assert!(matches!(&back[0], Entry::You(t) if t == "fix the login"));
+        assert!(back.iter().any(|e| matches!(e, Entry::Tool(t) if t.kind == Kind::Edit && t.label == "Edit auth.rs" && matches!(t.state, ToolState::Ok(_)))));
+        assert!(back.iter().any(|e| matches!(e, Entry::Reply { text, live: false } if text == "Fixed it.")));
     }
 
     #[test]
@@ -2014,7 +2099,9 @@ mod tests {
     fn opened_tool_call_shows_input_and_output() {
         let lines: Vec<String> = tool_lines(&tool(true, ToolState::Ok("30 lines".into())), true, 80, '⠋').iter().map(|l| strip(l)).collect();
         assert!(lines[0].starts_with("▌ ▾ ✎"), "highlighted and open: {}", lines[0]);
-        assert!(lines.iter().any(|l| l.ends_with("- let x = 1;")) && lines.iter().any(|l| l.ends_with("+ let x = 2;")));
+        assert!(lines.iter().any(|l| l.trim_end().ends_with("- let x = 1;")) && lines.iter().any(|l| l.trim_end().ends_with("+ let x = 2;")));
+        let raw = tool_lines(&tool(true, ToolState::Ok("30 lines".into())), true, 80, '⠋');
+        assert!(raw.iter().any(|l| l.contains("48;5;52m- let x = 1;")) && raw.iter().any(|l| l.contains("48;5;22m+ let x = 2;")), "removed lines on red, added on green");
         assert!(lines.iter().any(|l| l.ends_with("── output")));
         assert!(lines.iter().any(|l| l.ends_with("line 20")) && !lines.iter().any(|l| l.ends_with("line 21")));
         assert!(lines.last().unwrap().ends_with("… 10 more lines"));
@@ -2306,3 +2393,91 @@ fn waiting_on(shells: usize, subs: usize) -> String {
     }
 }
 
+
+// ---- threads: promptpad's own copy of each conversation ----------------------------
+
+fn kind_name(k: Kind) -> String { format!("{k:?}") }
+
+fn kind_of(s: &str) -> Kind {
+    match s { "Read" => Kind::Read, "Edit" => Kind::Edit, "Shell" => Kind::Shell, "Search" => Kind::Search, "Web" => Kind::Web, "Agent" => Kind::Agent, "Skill" => Kind::Skill, "Todo" => Kind::Todo, "Ask" => Kind::Ask, _ => Kind::Other }
+}
+
+/// The conversation as lines of JSON, one per message, tool call or note.
+fn thread_lines(entries: &[Entry]) -> String {
+    let mut out = String::new();
+    for e in entries {
+        let v = match e {
+            Entry::You(t) => serde_json::json!({ "t": "you", "text": t }),
+            Entry::Reply { text, .. } if text.trim().is_empty() => continue,
+            Entry::Reply { text, .. } => serde_json::json!({ "t": "reply", "text": text }),
+            Entry::Note(t) => serde_json::json!({ "t": "note", "text": t }),
+            Entry::Error(t) => serde_json::json!({ "t": "error", "text": t }),
+            Entry::Tool(t) => {
+                let state = match &t.state { ToolState::Ok(n) => format!("ok:{n}"), ToolState::Failed(n) => format!("failed:{n}"), ToolState::Denied => "denied".into(), ToolState::Running | ToolState::Stopped => "stopped".into() };
+                serde_json::json!({ "t": "tool", "id": t.id, "label": t.label, "kind": kind_name(t.kind), "input": t.input, "output": t.output, "state": state, "parent": t.parent })
+            }
+        };
+        out.push_str(&v.to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// A saved thread back as entries.
+fn thread_entries(saved: &str) -> Vec<Entry> {
+    saved.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter_map(|v| {
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        Some(match v["t"].as_str()? {
+            "you" => Entry::You(s("text")),
+            "reply" => Entry::Reply { text: s("text"), live: false },
+            "note" => Entry::Note(s("text")),
+            "error" => Entry::Error(s("text")),
+            "tool" => {
+                let st = s("state");
+                let state = if let Some(n) = st.strip_prefix("ok:") { ToolState::Ok(n.into()) } else if let Some(n) = st.strip_prefix("failed:") { ToolState::Failed(n.into()) } else if st == "denied" { ToolState::Denied } else { ToolState::Stopped };
+                Entry::Tool(Tool { id: s("id"), label: s("label"), kind: kind_of(&s("kind")), input: s("input"), output: s("output"), state, parent: v["parent"].as_str().map(String::from), now: String::new(), open: kind_of(&s("kind")) == Kind::Edit, background: false, started: Instant::now(), took: None, out_file: None })
+            }
+            _ => return None,
+        })
+    }).collect()
+}
+
+/// The last few messages of a saved thread, for a preview.
+pub(super) fn thread_preview(id: &str, w: usize) -> String {
+    let Ok(saved) = std::fs::read_to_string(store::thread_file(id)) else { return String::new() };
+    let mut lines: Vec<String> = vec![];
+    for e in thread_entries(&saved) {
+        match e {
+            Entry::You(t) => { lines.push(String::new()); lines.push(format!("You: {}", t.lines().next().unwrap_or(""))); }
+            Entry::Reply { text, .. } => { for l in text.lines().filter(|l| !l.trim().is_empty()).take(3) { lines.push(format!("  {l}")); } }
+            Entry::Tool(t) if t.parent.is_none() => lines.push(format!("  {} {}", t.kind.icon(), t.label)),
+            _ => {}
+        }
+    }
+    let keep = lines.len().saturating_sub(40);
+    lines[keep..].iter().map(|l| l.chars().take(w).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
+impl Chat {
+    /// Write the conversation to its thread file and list it under its project or
+    /// stack, so it can be read again later even if the agent forgets it.
+    fn save_thread(&mut self) {
+        if !self.entries.iter().any(|e| matches!(e, Entry::You(_))) { return; }
+        let body = thread_lines(&self.entries);
+        let Some(r) = self.rec.as_mut() else { return };
+        if r.thread.is_empty() { r.thread = store::new_thread_id(); }
+        let f = store::thread_file(&r.thread);
+        if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+        let _ = std::fs::write(&f, body);
+        store::remember_chat(r, None);
+    }
+
+    /// Show a thread promptpad saved.
+    fn load_thread(&mut self, id: &str) -> bool {
+        let Ok(saved) = std::fs::read_to_string(store::thread_file(id)) else { return false };
+        let es = thread_entries(&saved);
+        if es.is_empty() { return false; }
+        self.entries.extend(es);
+        true
+    }
+}

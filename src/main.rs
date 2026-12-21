@@ -14,6 +14,7 @@ mod tasks;
 mod style;
 mod term;
 mod update;
+mod usage;
 
 use std::io::IsTerminal;
 use std::path::Path;
@@ -39,7 +40,7 @@ Usage
 
 pp is a short name for promptpad: every command above also works as pp.
 
-Inside: Enter = new line, Ctrl+S = send, Ctrl+P projects, stacks and skills, Ctrl+T promptlates, Ctrl+R sessions, Ctrl+G agents, Ctrl+O settings, F1 help.";
+Inside: Enter = new line, Ctrl+S = send, Ctrl+P projects, stacks, threads and skills, Ctrl+T promptlates, Ctrl+R sessions, Ctrl+G agents, Ctrl+O settings, F1 help.";
 
 /// What the command line asks for.
 enum Cli {

@@ -50,7 +50,7 @@ promptpad changelog
 | Alt+↑ / Alt+↓ | move a line |
 | Ctrl+Z / Ctrl+Y | undo / redo |
 | Ctrl+Shift+Backspace | clear everything (undo with Ctrl+Z); also Ctrl+Shift+Delete or Ctrl+N |
-| Ctrl+P | projects, with Stacks and Skills tabs (Tab switches) |
+| Ctrl+P | projects, with Stacks, Threads and Skills tabs (Tab switches) |
 | Ctrl+T / Ctrl+G / Ctrl+R | promptlates / agents / sessions |
 | `/` | commands: promptpad's own and the agent's |
 | Ctrl+O | settings: agent, mode, access, promptlate, project |
@@ -81,7 +81,7 @@ Type `/` at the start of an empty prompt for a menu of commands, each marked wit
 
 **Promptlates** are promptpad's templates: plain Markdown files where `{{prompt}}` marks where your text goes, and `{{project}}`, `{{stack}}`, `{{cwd}}` and `{{date}}` are filled in for you. Built in: think-first, plan-only, bug-hunt, review, and api, ui and microservice for stacks.
 
-**Stacks** are the parts of a project that live in their own folders, like an API, a UI and a service. Add them in Ctrl+P, Stacks tab. Picking a stack starts the agent in its folder and switches to its promptlate.
+**Stacks** are groups of apps in their own folders that work together, like a web UI, a couple of APIs and some microservices. Make one in Ctrl+P, Stacks tab: name it, add its folders and give each a role (UI, API, microservice). Pick a stack and the agent can work in all of its folders, and every prompt starts by telling it what each app is and how they talk to each other: worked out from the roles, or written by you. Every conversation is kept as a thread under its project or stack. Picking a project or stack in Ctrl+P opens its latest thread, h lists its threads, the Threads tab lists them all, and /threads in a chat switches between them.
 
 **Sessions.** Every prompt you send is saved as a Markdown file in `~/.promptpad/sessions/session-YYYY-MM-DD`, one folder per promptpad run. `promptpad sessions` or Ctrl+R lists them: load any prompt back, or continue a session.
 

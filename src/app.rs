@@ -5,7 +5,7 @@
 use crate::agents::{self, NewAgent};
 use crate::editor::{parse_list, Editor, VRow};
 use crate::input::{self, Key, K};
-use crate::store::{self, Agent, AgentsDb, Config, HistoryEntry, Project, Template};
+use crate::store::{self, Agent, AgentsDb, Config, HistoryEntry, Project, Stack, Template};
 use crate::style::*;
 use crate::term;
 use crate::session::{self, Access};
@@ -19,7 +19,7 @@ mod slash;
 mod md;
 mod table;
 mod taskpane;
-use more::Nav;
+use more::{Nav, Threads};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -72,7 +72,7 @@ fn rule(w: usize) -> String { gray(&"─".repeat(w)) }
 /// The tab row of the Projects screen: Projects | Stacks | Skills.
 fn project_tabs(active: usize) -> String {
     let tab = |s: &str, on: bool| if on { inv(&format!(" {s} ")) } else { gray(&format!(" {s} ")) };
-    format!("{} {} {}", tab("Projects", active == 0), tab("Stacks", active == 1), tab("Skills", active == 2))
+    format!("{} {} {} {}", tab("Projects", active == 0), tab("Stacks", active == 1), tab("Threads", active == 2), tab("Skills", active == 3))
 }
 
 fn header(title: &str, right: &str, w: usize) -> String {
@@ -241,7 +241,8 @@ pub struct App {
     templates: Vec<Template>,
     projects: Vec<Project>,
     project: Option<String>,
-    /// The active stack of the active project, by id.
+    stacks: Vec<Stack>,
+    /// The active stack, by id. While one is active the agent works on its apps, not on a project.
     stack: Option<String>,
     /// This run's session folder name, created when the first prompt is sent.
     session: Option<String>,
@@ -269,15 +270,23 @@ impl App {
             if db.agents.iter().any(|x| &x.id == a) { cfg.default_agent = Some(a.clone()); }
         }
         let templates = store::list_templates();
+        // Each start begins fresh unless turned off in Settings: no promptlate, full access.
+        if cfg.fresh_start {
+            cfg.active_template = None;
+            cfg.access = "full".into();
+            store::save_config(&cfg);
+        }
         if let Some(t) = &o.template { cfg.active_template = if t == "none" { None } else { Some(t.clone()) }; }
         if let Some(t) = &cfg.active_template {
             if !templates.iter().any(|x| &x.name == t) { cfg.active_template = None; }
         }
         let projects = store::load_projects();
         let text = o.text.clone().unwrap_or_else(store::load_draft);
-        let mut app = App { cfg, db, templates, projects, project: None, stack: None, session: None, open_sessions_first: o.sessions, open_resume_first: o.resume, menu: slash::Menu::default(), ed: Editor::new(&text), status: None, last_save: Instant::now() };
+        let stacks = store::load_stacks();
+        let mut app = App { cfg, db, templates, projects, project: None, stacks, stack: None, session: None, open_sessions_first: o.sessions, open_resume_first: o.resume, menu: slash::Menu::default(), ed: Editor::new(&text), status: None, last_save: Instant::now() };
         app.project = app.start_project(o.project.as_deref());
-        app.stack = app.start_stack();
+        // Every start begins without a stack; pick one in Ctrl+P, Stacks.
+        app.set_stack(None);
         if o.project.is_some() && app.project.is_none() {
             app.set_status(format!("No project called \"{}\". Using the current folder.", o.project.unwrap()), true);
         }
@@ -327,20 +336,18 @@ impl App {
     fn agent(&self) -> Option<&Agent> { self.db.agents.iter().find(|a| Some(&a.id) == self.cfg.default_agent.as_ref()) }
     fn template(&self, name: Option<&str>) -> Option<&Template> { name.and_then(|n| self.templates.iter().find(|t| t.name == n)) }
     fn project_by(&self, id: Option<&str>) -> Option<&Project> { id.and_then(|i| self.projects.iter().find(|p| p.id == i)) }
+    fn stack_by(&self, id: Option<&str>) -> Option<&Stack> { id.and_then(|i| self.stacks.iter().find(|s| s.id == i)) }
     /// The folder an agent starts in: the stack's, else the project's, else the current folder.
     fn dir_of(&self, proj: Option<&str>, stack: Option<&str>) -> String {
-        match self.project_by(proj) {
-            Some(p) => p.stack(stack).map(|s| s.path.clone()).unwrap_or_else(|| p.path.clone()),
-            None => cwd(),
-        }
+        if let Some(d) = self.stack_by(stack).and_then(|s| s.dir()) { return d; }
+        self.project_by(proj).map(|p| p.path.clone()).unwrap_or_else(cwd)
     }
-    /// The folder for `id`, using the active stack when `id` is the active project.
+    /// The folder for `id`, or the active stack's while one is active.
     fn work_dir(&self, id: Option<&str>) -> String {
-        let stack = if id.is_some() && id == self.project.as_deref() { self.stack.as_deref() } else { None };
-        self.dir_of(id, stack)
+        self.dir_of(id, self.stack.as_deref())
     }
-    fn stack_name(&self, proj: Option<&str>, stack: Option<&str>) -> Option<String> {
-        self.project_by(proj).and_then(|p| p.stack(stack)).map(|s| s.name.clone())
+    fn stack_name(&self, _proj: Option<&str>, stack: Option<&str>) -> Option<String> {
+        self.stack_by(stack).map(|s| s.name.clone())
     }
     fn reload_templates(&mut self) { self.templates = store::list_templates(); }
 
@@ -365,21 +372,9 @@ impl App {
         None
     }
 
-    /// The stack to start in: the one whose folder holds the current folder;
-    /// else the last stack used, if the project is the last one used.
-    fn start_stack(&self) -> Option<String> {
-        let p = self.project_by(self.project.as_deref())?;
-        let here = norm_path(&cwd());
-        let sep = std::path::MAIN_SEPARATOR;
-        let inside = p.stacks.iter()
-            .filter(|s| { let sp = norm_path(&s.path); here == sp || here.starts_with(&format!("{sp}{sep}")) })
-            .max_by_key(|s| s.path.len());
-        if let Some(s) = inside { return Some(s.id.clone()); }
-        if self.cfg.active_project == self.project { self.cfg.active_stack.clone().filter(|id| p.stack(Some(id)).is_some()) } else { None }
-    }
-
+    /// Pick a project (None: the current folder). It replaces the active stack.
     fn set_project(&mut self, id: Option<String>) {
-        if id != self.project {
+        if id.is_some() {
             self.stack = None;
             self.cfg.active_stack = None;
         }
@@ -388,7 +383,7 @@ impl App {
         store::save_config(&self.cfg);
     }
 
-    /// Pick a stack of the active project (None: the whole project).
+    /// Pick a stack (None: back to the project or current folder).
     fn set_stack(&mut self, id: Option<String>) {
         self.cfg.active_stack = id.clone();
         self.stack = id;
@@ -417,13 +412,17 @@ impl App {
             gray("   promptlate "),
             self.cfg.active_template.as_deref().map(yellow).unwrap_or_else(|| gray("none")),
         );
-        let right = match self.project_by(self.project.as_deref()) {
-            Some(p) => {
-                let stack = p.stack(self.stack.as_deref()).map(|s| format!("{}{}", gray(" › "), cyan(&s.name))).unwrap_or_default();
-                let dir = self.work_dir(self.project.as_deref());
-                format!("{}{}{stack}{}", gray("project "), cyan(&p.name), if is_dir(&dir) { String::new() } else { red(" (folder missing)") })
+        let right = match (self.stack_by(self.stack.as_deref()), self.project_by(self.project.as_deref())) {
+            (Some(s), _) => {
+                let missing = s.apps.iter().filter(|a| !is_dir(&a.path)).count();
+                let n = s.apps.len();
+                format!("{}{}{}{}", gray("stack "), cyan(&s.name), gray(&format!(" · {n} app{}", if n == 1 { "" } else { "s" })), if missing > 0 { red(&format!(" ({missing} folder{} missing)", if missing == 1 { "" } else { "s" })) } else { String::new() })
             }
-            None => gray(&format!("folder {}", short_path(&cwd(), 36))),
+            (None, Some(p)) => {
+                let dir = self.work_dir(self.project.as_deref());
+                format!("{}{}{}", gray("project "), cyan(&p.name), if is_dir(&dir) { String::new() } else { red(" (folder missing)") })
+            }
+            (None, None) => gray(&format!("folder {}", short_path(&cwd(), 36))),
         };
         // This project's tasks: worked through in the chat (F4 there).
         let key = crate::tasks::key(self.project.as_deref(), &self.work_dir(self.project.as_deref()));
@@ -444,20 +443,44 @@ impl App {
             if let Some(a) = &agent { v.extend(slash::agent_commands(a, Path::new(&dir))); }
             v
         });
-        let used = slash::cards(&slash::used_in(&self.ed.text(), self.menu.cmds()), term::size().0.saturating_sub(G + 2));
-        if !used.is_empty() {
-            // Draw again with room for the cards under the text.
-            let st = self.st();
-            sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "", used.into_iter().map(|l| format!("{}{l}", " ".repeat(G))).collect());
-        }
+        let ww = term::size().0.saturating_sub(1);
+        let mut below: Vec<String> = slash::cards(&slash::used_in(&self.ed.text(), self.menu.cmds()), ww.saturating_sub(G + 1)).into_iter().map(|l| format!("{}{l}", " ".repeat(G))).collect();
+        // The / menu sits at the bottom, above the key hints, not over the text.
         if slash::typed(&self.ed).is_some() {
-            let (w, _) = term::size();
-            let menu = self.menu.rows(&self.ed, w.saturating_sub(1));
-            // The prompt is one line here, so the menu goes just below it.
-            let at = sc.cursor.map(|c| c.1 + 1).unwrap_or(3) + menu.len();
-            slash::overlay(&mut sc.rows, menu, at);
+            let menu = self.menu.rows(&self.ed, ww);
+            below.extend(menu);
+        }
+        if let Some(bar) = self.usage_row(ww) { below.push(bar); }
+        if !below.is_empty() {
+            let st = self.st();
+            let ph = if slash::typed(&self.ed).is_some() { "" } else { "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S. Type / for commands." };
+            sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, ph, below);
         }
         sc
+    }
+
+    /// The prompt with the stack's description in front, while on a stack.
+    fn with_stack(&self, stk: Option<&str>, text: String) -> String {
+        match self.stack_by(stk).filter(|s| !s.apps.is_empty()) {
+            Some(s) => format!("{}\n\n---\n\n{text}", s.prompt()),
+            None => text,
+        }
+    }
+
+    /// Claude, allowed into the stack's app folders outside the one it starts in.
+    fn stack_agent(&self, mut a: Agent, stk: Option<&str>) -> Agent {
+        if a.kind != "claude" { return a; }
+        let Some(s) = self.stack_by(stk) else { return a };
+        for d in s.extra_dirs().into_iter().rev() {
+            for list in [&mut a.args, &mut a.headless_args] { list.insert(0, d.clone()); list.insert(0, "--add-dir".into()); }
+        }
+        a
+    }
+
+    /// The usage bar under the editor: Claude only, and only while it's on in Settings.
+    fn usage_row(&self, w: usize) -> Option<String> {
+        if !self.cfg.usage_bar || self.agent().map(|a| a.kind.as_str()) != Some("claude") { return None; }
+        Some(crate::usage::row(crate::usage::load().as_ref(), w))
     }
 
     /// Run one of promptpad's commands from the main editor. Returns true to quit.
@@ -465,6 +488,16 @@ impl App {
         match name {
             "sessions" => self.open_sessions()?,
             "resume" => self.open_resume()?,
+            "threads" => {
+                // The active stack's or project's threads; with none there yet, every thread.
+                let of = match (self.stack_by(self.stack.as_deref()), self.project_by(self.project.as_deref())) {
+                    (Some(s), _) => Threads::Stack(s.id.clone(), s.name.clone()),
+                    (None, Some(p)) => Threads::Project(p.id.clone(), p.name.clone()),
+                    (None, None) => Threads::Folder(cwd()),
+                };
+                let of = if self.latest_thread(&of).is_some() { of } else { Threads::All };
+                self.open_threads(of)?;
+            }
             "projects" => self.open_projects()?,
             "promptlates" => self.open_templates()?,
             "agents" => self.open_agents()?,
@@ -492,6 +525,12 @@ impl App {
         if let Some(p) = self.menu.key(&mut self.ed, &k) {
             if let slash::Pick::Run(c) = p { return self.main_command(&c.name); }
             return Ok(false);
+        }
+        // Enter runs a promptpad command typed out on its own, like /sessions: it never goes to the agent.
+        if k.k == K::Enter && !k.ctrl && !k.alt {
+            if let Some((name, args)) = slash::own(slash::MAIN, &self.ed.text()).filter(|_| !self.ed.text().trim().contains('\n')) {
+                if args.is_empty() { self.ed.set_text(""); return self.main_command(&name); }
+            }
         }
         if k.is_ctrl('s') || (k.alt && k.k == K::Enter) {
             // A whole promptpad command typed out, like /sessions, runs here.
@@ -747,7 +786,7 @@ impl App {
             let sname = self.stack_name(proj.as_deref(), stk.as_deref());
             let raw = self.ed.text();
             let as_cmd = slash::prepare(&self.db.agents[ai], Path::new(&dir), &raw);
-            let text = as_cmd.clone().unwrap_or_else(|| store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref(), sname.as_deref()));
+            let text = as_cmd.clone().unwrap_or_else(|| self.with_stack(stk.as_deref(), store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref(), sname.as_deref())));
             let label = |s: &str| format!("  {}", gray(&format!("{s:<10}")));
             let many = self.db.agents.len() > 1;
             let mut rows = vec![header(&bold("Ready to send"), "", ww), rule(ww), String::new()];
@@ -776,8 +815,8 @@ impl App {
             }
             rows.push(format!(
                 "{}{}  {}",
-                label("Project"),
-                match (&pname, &sname) { (Some(p), Some(s)) => format!("{} {} {}", bold(p), gray("›"), bold(s)), (Some(p), None) => bold(p), _ => gray("current folder") },
+                label(if sname.is_some() { "Stack" } else { "Project" }),
+                match (&pname, &sname) { (_, Some(s)) => format!("{} {}", bold(s), gray(&format!("({})", self.stack_by(stk.as_deref()).map(|x| x.apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default()))), (Some(p), None) => bold(p), _ => gray("current folder") },
                 if is_dir(&dir) { gray(&short_path(&dir, ww.saturating_sub(40).max(10))) } else { red(&format!("folder not found: {dir}")) }
             ));
             rows.push(String::new());
@@ -812,12 +851,10 @@ impl App {
                         tpl = names[(i + 1) % names.len()].clone();
                     }
                     (_, Some('p')) => {
-                        // Steps through: current folder, each project, and each project's stacks.
+                        // Steps through: current folder, each project, then each stack.
                         let mut places: Vec<(Option<String>, Option<String>)> = vec![(None, None)];
-                        for p in &self.projects {
-                            places.push((Some(p.id.clone()), None));
-                            for s in &p.stacks { places.push((Some(p.id.clone()), Some(s.id.clone()))); }
-                        }
+                        for p in &self.projects { places.push((Some(p.id.clone()), None)); }
+                        for s in &self.stacks { if !s.apps.is_empty() { places.push((None, Some(s.id.clone()))); } }
                         let i = places.iter().position(|x| x.0 == proj && x.1 == stk).unwrap_or(0);
                         (proj, stk) = places[(i + 1) % places.len()].clone();
                     }
@@ -848,7 +885,9 @@ impl App {
         self.set_stack(stk.clone());
         let raw = self.ed.text();
         // An agent slash command goes as typed: a promptlate around it would stop it being a command.
-        let text = slash::prepare(&agent, Path::new(&dir), &raw).unwrap_or_else(|| store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref(), sname.as_deref()));
+        // On a stack, Claude may work in every app folder, not just the one it starts in.
+        let agent = self.stack_agent(agent, stk.as_deref());
+        let text = slash::prepare(&agent, Path::new(&dir), &raw).unwrap_or_else(|| self.with_stack(stk.as_deref(), store::compose(&raw, self.template(tpl.as_deref()), &dir, pname.as_deref(), sname.as_deref())));
         if mode == "inside" {
             if let Some(why) = session::unsupported(&agent) {
                 self.set_status(why, true);
@@ -858,7 +897,7 @@ impl App {
             self.ed.set_text("");
             self.save_draft();
             let place = match (pname, sname) {
-                (Some(p), Some(s)) => format!("{p} › {s}"),
+                (_, Some(s)) => format!("stack {s}"),
                 (Some(p), None) => p,
                 _ => short_path(&dir, 40),
             };
@@ -1163,9 +1202,11 @@ impl App {
     fn open_projects(&mut self) -> io::Result<()> {
         let mut st = LS { sel: self.project.as_deref().and_then(|id| self.projects.iter().position(|p| p.id == id)).map(|i| i + 1).unwrap_or(0), scroll: 0 };
         loop {
-            let mut items = vec![Item::new("Current folder", short_path(&cwd(), 70)).tagged(self.project.is_none())];
+            let chats = store::load_chats();
+            let threads = |of: Threads| { let n = chats.iter().filter(|c| of.holds(c)).count(); if n == 0 { String::new() } else { gray(&format!("  {n} thread{}", if n == 1 { "" } else { "s" })) } };
+            let mut items = vec![Item::new("Current folder", format!("{}{}", short_path(&cwd(), 70), threads(Threads::Folder(cwd())))).tagged(self.project.is_none() && self.stack.is_none())];
             for p in &self.projects {
-                let detail = format!("{}{}", short_path(&p.path, 70), if is_dir(&p.path) { String::new() } else { red("  folder missing") });
+                let detail = format!("{}{}{}", short_path(&p.path, 70), if is_dir(&p.path) { String::new() } else { red("  folder missing") }, threads(Threads::Project(p.id.clone(), String::new())));
                 items.push(Item { label: p.name.clone(), tag: String::new(), detail }.tagged(self.project.as_deref() == Some(p.id.as_str())));
             }
             let add_detail = if self.projects.is_empty() { "No projects yet. Add the folders you work in so you can switch between them." } else { "" };
@@ -1173,9 +1214,9 @@ impl App {
             let add_idx = items.len() - 1;
             let spec = ListSpec {
                 title: project_tabs(0),
-                subtitle: Some("Agents start inside the selected project (●), so they work on the right code. Pick one, or add a folder. Tab shows the project's stacks, then its skills.".into()),
+                subtitle: Some("Agents start inside the selected project (●), so they work on the right code. Pick one, or add a folder. Tab shows your stacks, then the project's skills.".into()),
                 items, previews: None, preview_title: "",
-                hints: &[("Enter", "select"), ("Tab", "stacks"), ("a", "add folder"), ("r", "rename"), ("d", "remove"), ("Esc", "back")],
+                hints: &[("Enter", "open latest thread"), ("u", "use, new prompt"), ("h", "threads"), ("Tab", "stacks"), ("a", "add folder"), ("r", "rename"), ("d", "remove"), ("Esc", "back")],
                 empty: "",
             };
             let ev = self.list(&spec, &mut st)?;
@@ -1189,13 +1230,13 @@ impl App {
                 };
                 if !is_dir(&dir) { self.set_status(format!("That folder doesn't exist anymore: {dir}"), true); continue; }
                 let pid = match (&cur, st.sel) { (Some(p), _) => Some(p.id.clone()), (None, 0) => None, _ => self.project.clone() };
-                // 1 = Stacks, 2 = Skills; stepping past either end comes back here.
-                let mut tab = if *k == K::Tab { 1 } else { 2 };
+                // 1 = Stacks, 2 = Threads, 3 = Skills; stepping past either end comes back here.
+                let mut tab = if *k == K::Tab { 1 } else { 3 };
                 loop {
-                    let nav = if tab == 1 { self.project_stacks(pid.clone(), &name)? } else { self.project_skills(&dir, &name)? };
+                    let nav = match tab { 1 => self.project_stacks(pid.clone(), &name)?, 2 => self.threads_tab()?, _ => self.project_skills(&dir, &name)? };
                     match nav {
                         Nav::Close => return Ok(()),
-                        Nav::Next => { tab += 1; if tab > 2 { break; } }
+                        Nav::Next => { tab += 1; if tab > 3 { break; } }
                         Nav::Prev => { tab -= 1; if tab < 1 { break; } }
                     }
                 }
@@ -1206,18 +1247,31 @@ impl App {
                 LE::Select(i) if i == add_idx => { self.add_project()?; }
                 LE::Select(0) => {
                     self.set_project(None);
+                    self.set_stack(None);
                     self.set_status(format!("Using the current folder: {}", cwd()), false);
                     return Ok(());
                 }
                 LE::Select(i) => {
                     let p = self.projects[i - 1].clone();
                     if !is_dir(&p.path) { self.set_status(format!("That folder doesn't exist anymore: {}", p.path), true); continue; }
-                    self.set_project(Some(p.id));
+                    self.set_project(Some(p.id.clone()));
+                    // A project with threads opens on its latest one; /threads there switches.
+                    if let Some(rec) = self.latest_thread(&Threads::Project(p.id.clone(), String::new())) {
+                        if self.reopen(rec)? { return Ok(()); }
+                    }
                     self.set_status(format!("Project: {}", p.name), false);
                     return Ok(());
                 }
                 LE::Key(k) => match (k.plain(), cur) {
                     (Some('a'), _) => { self.add_project()?; }
+                    (Some('h'), Some(p)) => self.open_threads(Threads::Project(p.id.clone(), p.name.clone()))?,
+                    (Some('u'), Some(p)) => {
+                        if !is_dir(&p.path) { self.set_status(format!("That folder doesn't exist anymore: {}", p.path), true); continue; }
+                        self.set_project(Some(p.id.clone()));
+                        self.set_status(format!("Project: {} (new prompt)", p.name), false);
+                        return Ok(());
+                    }
+                    (Some('h'), None) if st.sel == 0 => self.open_threads(Threads::Folder(cwd()))?,
                     (Some('r'), Some(p)) => {
                         if let Some(name) = self.ask_text("Rename project", "New name:", &p.name, false, "")? {
                             if !name.trim().is_empty() {
@@ -1257,12 +1311,12 @@ impl App {
             }).collect();
             let count = match found.len() { 0 => "no skills".to_string(), 1 => "1 skill".to_string(), n => format!("{n} skills") };
             let spec = ListSpec {
-                title: project_tabs(2),
+                title: project_tabs(3),
                 subtitle: Some(format!("{count} in {name} ({}). promptpad looks for SKILL.md, skills.md and SKILLS.md files, such as .claude/skills/<name>/SKILL.md.", short_path(dir, 50))),
                 items,
                 previews: Some(texts.clone()),
                 preview_title: "skill file",
-                hints: &[("Enter", "use in prompt"), ("v", "view file"), ("r", "rescan"), ("Tab", "projects"), ("Shift+Tab", "stacks"), ("Esc", "back")],
+                hints: &[("Enter", "use in prompt"), ("v", "view file"), ("r", "rescan"), ("Tab", "projects"), ("Shift+Tab", "threads"), ("Esc", "back")],
                 empty: "No skills in this folder. Add a SKILL.md (for example .claude/skills/<name>/SKILL.md), then press r.",
             };
             match self.list(&spec, &mut st)? {
@@ -1454,7 +1508,7 @@ impl App {
   Pasting                    pasted line breaks never trigger anything
 
 SCREENS
-  Ctrl+P   projects, stacks and skills (Tab switches)
+  Ctrl+P   projects, stacks, threads and skills (Tab switches)
   Ctrl+T   promptlates    Ctrl+G   agents      Ctrl+R   sessions
   Ctrl+O   settings       F1       this help
   Ctrl+Q   quit (draft is kept)
@@ -1486,9 +1540,20 @@ PROJECTS
   home folder, it remembers the last project you used.
 
 STACKS
-  A stack is a part of a project in its own folder: an API, a UI, a service.
-  Ctrl+P, then Tab: add stacks (a), give each a promptlate (t). Picking a
-  stack starts the agent in its folder and switches to its promptlate.
+  A stack is a group of apps in their own folders that work together: a UI,
+  APIs, microservices. Ctrl+P, then Tab: n makes a stack and adds its folders,
+  each with a role. e edits the folders, c says how they connect. Picking a
+  stack lets the agent work in all its folders, and every prompt starts by
+  telling it what each app is and how they talk to each other. You start
+  with no stack each time; No stack at the top goes back to none.
+
+THREADS
+  Every conversation inside promptpad is kept as a thread, under the project,
+  stack or folder it ran in. In Ctrl+P, Enter on a project or stack opens its
+  latest thread (u picks it for a new prompt instead), and h lists its threads.
+  The Threads tab lists every thread with when it was last updated and where it
+  belongs. /threads in the editor lists the threads where you are; in a chat
+  it switches to another thread there or starts a new one. /resume lists every thread too.
 
 SKILLS
   Ctrl+P, then Tab twice: every SKILL.md, skills.md or SKILLS.md in the
@@ -1524,5 +1589,29 @@ AGENTS
 FILES
   {}", p.profiles.display(), p.root.display());
         self.show_message("Help", &text)
+    }
+}
+
+#[cfg(test)]
+mod look {
+    use super::*;
+
+    /// PROMPTPAD_HOME=<empty dir> PP_TEST_SIZE=110x26 cargo test look -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn look() {
+        let u = crate::usage::Usage { five_hour: Some(crate::usage::Window { used: 0.07, resets: store::now_ms() / 1000 + 11_520 }), week: Some(crate::usage::Window { used: 0.36, resets: store::now_ms() / 1000 + 248_400 }) };
+        crate::usage::save(&u);
+        let mut app = App::new(Opts { agent: None, sessions: false, resume: false, template: None, project: None, text: Some("/se".into()) });
+        app.ed.end();
+        app.stacks = vec![Stack { id: "shop".into(), name: "Shop".into(), apps: vec![
+            store::StackApp { name: "web".into(), path: "C:\\code\\shop\\web".into(), role: "ui".into() },
+            store::StackApp { name: "orders-api".into(), path: "C:\\code\\shop\\orders-api".into(), role: "api".into() },
+            store::StackApp { name: "billing".into(), path: "C:\\code\\shop\\billing".into(), role: "service".into() },
+        ], ..Default::default() }];
+        app.stack = Some("shop".into());
+        println!("access {} promptlate {:?}", app.cfg.access, app.cfg.active_template);
+        for r in app.render_main().rows { println!("|{}", strip(&r)); }
+        println!("{}", app.with_stack(Some("shop"), "Add a coupon field".into()));
     }
 }

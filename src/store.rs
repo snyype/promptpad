@@ -24,6 +24,8 @@ pub struct Paths {
     pub projects: PathBuf,
     /// Chats run inside promptpad, so `promptpad --resume` can reopen them.
     pub chats: PathBuf,
+    /// Stacks: groups of app folders that work together.
+    pub stacks: PathBuf,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -47,6 +49,7 @@ pub fn paths() -> &'static Paths {
             last_prompt: root.join("last-prompt.md"),
             projects: root.join("projects.json"),
             chats: root.join("chats.json"),
+            stacks: root.join("stacks.json"),
             root,
         }
     })
@@ -54,9 +57,10 @@ pub fn paths() -> &'static Paths {
 
 // ---- data types ------------------------------------------------------------
 
-fn default_template() -> Option<String> { Some("think-first".into()) }
+fn default_template() -> Option<String> { None }
 fn default_mode() -> String { "inside".into() }
-fn default_access() -> String { "edits".into() }
+fn default_access() -> String { "full".into() }
+fn yes() -> bool { true }
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -76,11 +80,17 @@ pub struct Config {
     /// What an agent running inside promptpad may do: "read-only", "edits" or "full".
     #[serde(default = "default_access")]
     pub access: String,
+    /// Each start begins with no promptlate and full access (false: keep the last choices).
+    #[serde(default = "yes")]
+    pub fresh_start: bool,
+    /// Show the Claude usage bar at the bottom of the editor.
+    #[serde(default = "yes")]
+    pub usage_bar: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { default_agent: None, active_template: default_template(), mode: default_mode(), active_project: None, active_stack: None, access: default_access() }
+        Config { default_agent: None, active_template: default_template(), mode: default_mode(), active_project: None, active_stack: None, access: default_access(), fresh_start: true, usage_bar: true }
     }
 }
 
@@ -116,24 +126,118 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub path: String,
-    /// Parts of the project that live in their own folders: an API, a UI, a service…
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stacks: Vec<Stack>,
+    /// Before 1.10 a stack was one folder inside a project. Read once to move
+    /// them into stacks.json, never written back.
+    #[serde(default, skip_serializing)]
+    pub stacks: Vec<OldStack>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct OldStack {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+/// A stack: apps in their own folders that work together, like a UI, an API
+/// and some services. An agent started on a stack can work in all of them and
+/// is told what each one is and how they connect.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Stack {
     pub id: String,
     pub name: String,
-    pub path: String,
+    #[serde(default)]
+    pub apps: Vec<StackApp>,
+    /// How the apps talk to each other, in the user's words. Empty: worked out from their roles.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub links: String,
     /// The promptlate chosen automatically when this stack is picked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promptlate: Option<String>,
 }
 
-impl Project {
-    pub fn stack(&self, id: Option<&str>) -> Option<&Stack> { id.and_then(|i| self.stacks.iter().find(|s| s.id == i)) }
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct StackApp {
+    pub name: String,
+    pub path: String,
+    /// "ui", "api", "service" or "other".
+    #[serde(default)]
+    pub role: String,
 }
+
+pub const ROLES: [&str; 4] = ["ui", "api", "service", "other"];
+
+pub fn role_label(r: &str) -> &'static str {
+    match r { "ui" => "UI", "api" => "API", "service" => "microservice", _ => "app" }
+}
+
+/// A role that fits a folder's name.
+pub fn guess_role(name: &str) -> &'static str {
+    let n = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    if has(&["service", "svc", "worker", "queue"]) { "service" }
+    else if has(&["api", "server", "backend", "back-end"]) { "api" }
+    else if has(&["ui", "web", "front", "client", "app", "mobile", "site"]) { "ui" }
+    else { "other" }
+}
+
+impl Stack {
+    /// The folder the agent starts in: the folder that holds all the apps, when
+    /// that is a real project folder (not a drive or your home folder); else the first app's.
+    pub fn dir(&self) -> Option<String> {
+        let first = self.apps.first()?;
+        if self.apps.len() == 1 { return Some(first.path.clone()); }
+        let mut common = PathBuf::from(&first.path);
+        for a in &self.apps[1..] {
+            while !Path::new(&a.path).starts_with(&common) {
+                if !common.pop() { return Some(first.path.clone()); }
+            }
+        }
+        let shallow = common.parent().is_none() || common.components().count() <= 1;
+        let home = norm(&common.to_string_lossy()) == norm(&home_dir().to_string_lossy());
+        Some(if shallow || home { first.path.clone() } else { common.to_string_lossy().into_owned() })
+    }
+
+    /// App folders outside the start folder: the agent is given access to them too.
+    pub fn extra_dirs(&self) -> Vec<String> {
+        let Some(d) = self.dir() else { return vec![] };
+        self.apps.iter().filter(|a| !Path::new(&a.path).starts_with(&d)).map(|a| a.path.clone()).collect()
+    }
+
+    fn named(&self, role: &str) -> Vec<String> { self.apps.iter().filter(|a| a.role == role).map(|a| a.name.clone()).collect() }
+
+    /// How the apps connect: the user's words, else worked out from the roles.
+    pub fn connections(&self) -> Vec<String> {
+        if !self.links.trim().is_empty() { return self.links.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(); }
+        let list = |v: &[String]| match v.len() { 0 => String::new(), 1 => v[0].clone(), n => format!("{} and {}", v[..n - 1].join(", "), v[n - 1]) };
+        let (ui, api, svc, other) = (self.named("ui"), self.named("api"), self.named("service"), self.named("other"));
+        let mut out = vec![];
+        for u in &ui {
+            if !api.is_empty() { out.push(format!("{u} (UI) calls {} (API).", list(&api))); }
+            else if !svc.is_empty() { out.push(format!("{u} (UI) calls {} (microservice{}).", list(&svc), if svc.len() > 1 { "s" } else { "" })); }
+        }
+        if api.len() > 1 { out.push(format!("The APIs {} call each other.", list(&api))); }
+        if !api.is_empty() && !svc.is_empty() { out.push(format!("{} (API) and {} (microservice{}) call each other.", list(&api), list(&svc), if svc.len() > 1 { "s" } else { "" })); }
+        if svc.len() > 1 { out.push(format!("The microservices {} call each other.", list(&svc))); }
+        for o in &other { out.push(format!("{o} works alongside the others.")); }
+        out
+    }
+
+    /// What the agent is told about the stack, before the prompt.
+    pub fn prompt(&self) -> String {
+        let mut s = format!("You are working on the {} stack: {} apps that work together as one system.\n\nApps:\n", self.name, self.apps.len());
+        for a in &self.apps { s.push_str(&format!("- {} ({}): {}\n", a.name, role_label(&a.role), a.path)); }
+        let links = self.connections();
+        if !links.is_empty() {
+            s.push_str("\nHow they connect:\n");
+            for l in links { s.push_str(&format!("- {l}\n")); }
+        }
+        s.push_str("\nTreat the stack as one system. When you change how one app talks to another (an endpoint, a request or response shape, an event, a shared type or setting), update the apps on the other side in the same change so they keep working together. At the end, name the apps you changed.");
+        s
+    }
+}
+
+fn norm(p: &str) -> String { p.trim_end_matches(['/', '\\']).to_lowercase() }
 
 #[derive(Serialize, Deserialize, Default)]
 struct ProjectsFile {
@@ -186,6 +290,9 @@ pub struct ChatRecord {
     /// Messages sent in it.
     #[serde(default)]
     pub messages: usize,
+    /// promptpad's own copy of the conversation: threads/<thread>.jsonl. Empty before 1.10.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread: String,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -195,7 +302,7 @@ struct ChatsFile {
 }
 
 /// How many chats `promptpad --resume` remembers.
-pub const MAX_CHATS: usize = 100;
+pub const MAX_CHATS: usize = 500;
 
 #[derive(Clone, Debug)]
 pub struct Template {
@@ -370,6 +477,32 @@ pub fn save_agents(db: &AgentsDb) { write_json(&paths().agents, db) }
 pub fn load_projects() -> Vec<Project> { read_json::<ProjectsFile>(&paths().projects).map(|f| f.projects).unwrap_or_default() }
 pub fn save_projects(list: &[Project]) { write_json(&paths().projects, &ProjectsFile { projects: list.to_vec() }) }
 
+#[derive(Serialize, Deserialize, Default)]
+struct StacksFile {
+    #[serde(default)]
+    stacks: Vec<Stack>,
+}
+
+pub fn load_stacks() -> Vec<Stack> {
+    if let Some(f) = read_json::<StacksFile>(&paths().stacks) { return f.stacks; }
+    // First run after 1.10: a project's old stacks become one stack of apps.
+    let moved = migrate_stacks(&load_projects());
+    if !moved.is_empty() { save_stacks(&moved); }
+    moved
+}
+
+pub fn save_stacks(list: &[Stack]) { write_json(&paths().stacks, &StacksFile { stacks: list.to_vec() }) }
+
+/// Each project that had stacks (folders inside it) becomes a stack with those folders as its apps.
+pub fn migrate_stacks(projects: &[Project]) -> Vec<Stack> {
+    projects.iter().filter(|p| !p.stacks.is_empty()).map(|p| Stack {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        apps: p.stacks.iter().map(|s| StackApp { name: s.name.clone(), path: s.path.clone(), role: guess_role(&s.name).into() }).collect(),
+        ..Default::default()
+    }).collect()
+}
+
 fn parse_template(file: &Path) -> Option<Template> {
     let raw = read_text(file)?.replace("\r\n", "\n");
     let name = file.file_stem()?.to_string_lossy().into_owned();
@@ -425,13 +558,23 @@ pub fn remember_chat(rec: &ChatRecord, replaces: Option<&str>) {
 }
 
 fn add_chat(list: &mut Vec<ChatRecord>, rec: ChatRecord, replaces: Option<&str>) {
-    list.retain(|c| !(c.agent == rec.agent && (c.session == rec.session || Some(c.session.as_str()) == replaces)));
+    list.retain(|c| {
+        let same_thread = !rec.thread.is_empty() && c.thread == rec.thread;
+        let same_session = c.agent == rec.agent && ((!rec.session.is_empty() && c.session == rec.session) || (replaces.is_some() && Some(c.session.as_str()) == replaces));
+        !(same_thread || same_session)
+    });
     list.insert(0, rec);
     list.sort_by(|a, b| b.updated.cmp(&a.updated));
     list.truncate(MAX_CHATS);
 }
 
 /// A chat's title: the first line of its first prompt that has words in it.
+/// Where a thread's messages are kept.
+pub fn thread_file(id: &str) -> PathBuf { paths().root.join("threads").join(format!("{id}.jsonl")) }
+
+/// A new thread id: the time, and the process, so two windows never clash.
+pub fn new_thread_id() -> String { format!("t{}-{}", now_ms(), std::process::id()) }
+
 pub fn chat_title(prompt: &str) -> String {
     let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if line.chars().count() > 80 { format!("{}…", line.chars().take(79).collect::<String>()) } else { line.to_string() }
@@ -556,7 +699,50 @@ mod tests {
         assert_eq!(c.default_agent.as_deref(), Some("claude"));
         assert_eq!(c.active_template, None);
         let d: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(d.active_template.as_deref(), Some("think-first"));
+        assert_eq!((d.active_template.as_deref(), d.access.as_str(), d.fresh_start, d.usage_bar), (None, "full", true, true), "new installs: no promptlate, full access");
+    }
+
+    fn app(name: &str, path: &str, role: &str) -> StackApp { StackApp { name: name.into(), path: path.into(), role: role.into() } }
+
+    #[test]
+    fn stacks_hold_several_apps() {
+        let shop = Stack { id: "shop".into(), name: "Shop".into(), apps: vec![app("web", "/code/shop/web", "ui"), app("api", "/code/shop/api", "api"), app("auth", "/code/shop/auth", "api"), app("billing", "/code/shop/billing", "service")], ..Default::default() };
+        assert_eq!(shop.dir().as_deref(), Some(Path::new("/code/shop").to_str().unwrap()), "starts in the folder that holds them");
+        assert!(shop.extra_dirs().is_empty());
+        assert_eq!(shop.connections(), [
+            "web (UI) calls api and auth (API).",
+            "The APIs api and auth call each other.",
+            "api and auth (API) and billing (microservice) call each other.",
+        ]);
+        let p = shop.prompt();
+        assert!(p.starts_with("You are working on the Shop stack: 4 apps"), "{p}");
+        assert!(p.contains("- billing (microservice): /code/shop/billing"));
+        let apart = Stack { apps: vec![app("web", "/a/web", "ui"), app("api", "/b/api", "api")], ..Default::default() };
+        assert_eq!(apart.dir().as_deref(), Some("/a/web"), "no shared project folder: the first app");
+        assert_eq!(apart.extra_dirs(), ["/b/api"]);
+        let own = Stack { links: "web posts orders to api\napi sends events to billing".into(), ..shop.clone() };
+        assert_eq!(own.connections(), ["web posts orders to api", "api sends events to billing"], "the user's words win");
+    }
+
+    #[test]
+    fn chats_without_a_session_are_kept_by_thread() {
+        let mut list = vec![];
+        let a = ChatRecord { agent: "codex".into(), thread: "t1".into(), title: "one".into(), updated: 1, ..Default::default() };
+        let b = ChatRecord { agent: "codex".into(), thread: "t2".into(), title: "two".into(), updated: 2, ..Default::default() };
+        add_chat(&mut list, a.clone(), None);
+        add_chat(&mut list, b, None);
+        assert_eq!(list.len(), 2, "no session id: told apart by thread");
+        add_chat(&mut list, ChatRecord { messages: 3, updated: 3, ..a }, None);
+        assert_eq!((list.len(), list[0].thread.as_str(), list[0].messages), (2, "t1", 3), "the same thread is updated, not added");
+    }
+
+    #[test]
+    fn old_stacks_move_into_a_stack() {
+        let p: Project = serde_json::from_str(r#"{"id":"snype","name":"snype","path":"C:\\x","stacks":[{"id":"arena","name":"SnypeArena","path":"C:\\x\\arena","promptlate":"ui"},{"id":"api","name":"orders-api","path":"C:\\x\\api"}]}"#).unwrap();
+        let s = migrate_stacks(&[p.clone()]);
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].name.as_str(), s[0].apps.len(), s[0].apps[1].role.as_str()), ("snype", 2, "api"));
+        assert!(!serde_json::to_string(&p).unwrap().contains("stacks"), "old stacks are not written back");
     }
 
     fn rec(agent: &str, session: &str, updated: u64) -> ChatRecord {

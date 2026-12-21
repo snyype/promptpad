@@ -4,9 +4,9 @@
 use super::*;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Row { Agent, Mode, Access, Template, Project }
+enum Row { Agent, Mode, Access, Template, Project, Start, Usage }
 
-const ROWS: [Row; 5] = [Row::Agent, Row::Mode, Row::Access, Row::Template, Row::Project];
+const ROWS: [Row; 7] = [Row::Agent, Row::Mode, Row::Access, Row::Template, Row::Project, Row::Start, Row::Usage];
 const MODES: [&str; 3] = ["inside", "interactive", "headless"];
 
 fn mode_label(m: &str) -> &'static str {
@@ -75,6 +75,8 @@ impl App {
             Row::Template => ("Promptlate", self.cfg.active_template.clone().unwrap_or_else(|| "none".into()), format!("{} available", self.templates.len())),
             Row::Project => ("Project", self.project_by(self.project.as_deref()).map(|p| p.name.clone()).unwrap_or_else(|| "current folder".into()),
                 if self.projects.is_empty() { "add folders with Ctrl+P".into() } else { format!("{} saved", self.projects.len()) }),
+            Row::Start => ("Each start", if self.cfg.fresh_start { "no promptlate, full access".into() } else { "keep last choices".into() }, String::new()),
+            Row::Usage => ("Usage bar", if self.cfg.usage_bar { "on".into() } else { "off".into() }, "Claude only".into()),
         }
     }
 
@@ -89,6 +91,8 @@ impl App {
             }
             Row::Template => "The promptlate wrapped around your prompt when you send. Create and edit promptlates in Ctrl+T.".into(),
             Row::Project => "The folder the agent starts in. Save folders as projects with Ctrl+P.".into(),
+            Row::Start => "With \"no promptlate, full access\", every promptpad start resets to those, whatever you picked last time. Choose \"keep last choices\" to start where you left off.".into(),
+            Row::Usage => "The bar at the bottom of the editor and chat showing how much of your Claude plan's 5-hour and weekly limits you've used. It updates each time Claude replies.".into(),
         }
     }
 
@@ -114,6 +118,8 @@ impl App {
                 let i = names.iter().position(|x| *x == self.cfg.active_template).unwrap_or(0);
                 self.cfg.active_template = names[step(i, names.len(), dir)].clone();
             }
+            Row::Start => self.cfg.fresh_start = !self.cfg.fresh_start,
+            Row::Usage => self.cfg.usage_bar = !self.cfg.usage_bar,
             Row::Project => {
                 let ids: Vec<Option<String>> = std::iter::once(None).chain(self.projects.iter().map(|p| Some(p.id.clone()))).collect();
                 let i = ids.iter().position(|x| *x == self.project).unwrap_or(0);
