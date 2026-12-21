@@ -149,14 +149,21 @@ pub fn hints_line(hints: &[(&str, &str)], w: usize) -> String {
 
 /// Highlight {{placeholders}} in yellow.
 // The agent's commands and skills, so a /name in a prompt can stand out.
+#[cfg(not(test))]
 static COMMANDS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
 
-/// Tests that change the known commands take this first: they share one list.
+// Tests run in parallel, one thread each: give each its own list, so a test
+// that renders a screen (and reloads the commands) can't clear another's.
 #[cfg(test)]
-pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! { static COMMANDS: std::sync::RwLock<Vec<String>> = const { std::sync::RwLock::new(Vec::new()) }; }
+
+fn with_commands<R>(f: impl FnOnce(&std::sync::RwLock<Vec<String>>) -> R) -> R {
+    #[cfg(not(test))] { f(&COMMANDS) }
+    #[cfg(test)] { COMMANDS.with(|c| f(c)) }
+}
 
 pub fn set_commands(names: Vec<String>) {
-    if let Ok(mut g) = COMMANDS.write() { *g = names.into_iter().map(|n| n.to_lowercase()).collect(); }
+    with_commands(|c| if let Ok(mut g) = c.write() { *g = names.into_iter().map(|n| n.to_lowercase()).collect(); });
 }
 
 /// Cyan on a dark chip. Same width as the text, so cursors and wrapping stay put.
@@ -164,7 +171,10 @@ pub fn chip(s: &str) -> String { format!("\x1b[36;48;5;236m{s}\x1b[39;49m") }
 
 /// Where each known /command or /skill sits in `t`: byte ranges, slash included.
 pub fn command_spans(t: &str) -> Vec<(usize, usize)> {
-    let Ok(known) = COMMANDS.read() else { return vec![] };
+    with_commands(|c| match c.read() { Ok(known) => spans_of(t, &known), Err(_) => vec![] })
+}
+
+fn spans_of(t: &str, known: &[String]) -> Vec<(usize, usize)> {
     if known.is_empty() { return vec![]; }
     let b = t.as_bytes();
     let mut out = vec![];
@@ -281,7 +291,6 @@ mod tests {
     }
     #[test]
     fn commands_stand_out() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_commands(vec!["dataviz".into(), "team:check".into()]);
         let t = "use /dataviz, then /team:check. Not /usr/bin or a/dataviz or /unknown";
         let spans: Vec<&str> = command_spans(t).iter().map(|&(a, z)| &t[a..z]).collect();

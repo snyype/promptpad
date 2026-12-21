@@ -1895,7 +1895,6 @@ mod tests {
 
     #[test]
     fn sent_messages_show_used_skills() {
-        let _g = crate::style::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = chat();
         c.menu.load("k".into(), || vec![slash::Cmd { name: "dataviz".into(), desc: String::new(), src: slash::Src::Skill("Claude Code".into()) }]);
         c.entries.push(Entry::You("Chart last week's sales with /dataviz please".into()));

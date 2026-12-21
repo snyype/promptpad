@@ -279,7 +279,6 @@ mod tests {
 
     #[test]
     fn cards_for_used_commands() {
-        let _g = crate::style::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cmds = vec![
             Cmd { name: "dataviz".into(), desc: String::new(), src: Src::Skill("Claude Code".into()) },
             Cmd { name: "review".into(), desc: String::new(), src: Src::Agent("Claude Code".into()) },
@@ -308,7 +307,6 @@ mod tests {
 
     #[test]
     fn typing_and_matching() {
-        let _g = crate::style::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ed = Editor::new("/rev");
         assert_eq!(typed(&ed).as_deref(), Some("rev"));
         ed.set_text("/review src");
