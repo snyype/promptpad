@@ -2,6 +2,14 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.2] - 2026-12-21
+
+### Fixed
+- `/tasks` works in a chat again. 1.9.0 registered it as a main-editor command, so in a chat `/tasks [ ] Add a login page` was sent to Claude as a message instead of adding a task, and `/tasks` was missing from the chat's `/` menu. In the main editor it was listed but did nothing; it is now only offered in a chat, where the task list lives.
+
+### Changed
+- The task count is always in the header, on the right: "☑ 0 tasks" before the first task, then "☑ 2/5 tasks done". In a chat it can be clicked to open the task list, so the list is easy to find before it has anything in it. In a narrow window the count is the first thing left out, so the rest of the header stays.
+
 ## [1.9.1] - 2026-12-21
 
 ### Fixed

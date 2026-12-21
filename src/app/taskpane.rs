@@ -63,10 +63,10 @@ impl TaskPane {
 
     pub(super) fn count(&self) -> (usize, usize) { tasks::count(&self.list) }
 
-    /// "2/5 tasks done", for the header.
+    /// "☑ 2/5 tasks done" (or "☑ 0 tasks"), for the header.
     pub(super) fn summary(&self) -> String {
         let (d, n) = self.count();
-        format!("{d}/{n} task{} done", if n == 1 { "" } else { "s" })
+        tasks::label(d, n)
     }
 
     /// Open and take the keys, or close.

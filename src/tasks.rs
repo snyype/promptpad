@@ -58,6 +58,12 @@ pub fn save(key: &str, list: &[Task]) {
 /// (done, total) for a list.
 pub fn count(list: &[Task]) -> (usize, usize) { (list.iter().filter(|t| t.done).count(), list.len()) }
 
+/// The header's task chip: "☑ 0 tasks" while the list is empty, then "☑ 2/5 tasks done".
+pub fn label(done: usize, total: usize) -> String {
+    if total == 0 { return "☑ 0 tasks".into(); }
+    format!("☑ {done}/{total} task{} done", if total == 1 { "" } else { "s" })
+}
+
 /// Strip a list marker ("- ", "* ", "3. ") from the front of a line.
 fn unlist(t: &str) -> &str {
     let t = t.trim();
@@ -126,6 +132,13 @@ pub fn ask(t: &Task) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_label() {
+        assert_eq!(label(0, 0), "☑ 0 tasks");
+        assert_eq!(label(0, 1), "☑ 0/1 task done");
+        assert_eq!(label(2, 5), "☑ 2/5 tasks done");
+    }
 
     #[test]
     fn typed_tasks() {

@@ -42,7 +42,6 @@ impl Cmd {
 pub(super) const MAIN: &[(&str, &str)] = &[
     ("sessions", "past sessions and their prompts"),
     ("resume", "reopen a chat you had inside promptpad"),
-    ("tasks", "this project's tasks (F4); /tasks [ ] Add a login page adds one"),
     ("subagents", "pick a subagent for the agent to use"),
     ("projects", "projects, stacks and skills"),
     ("promptlates", "pick, write or edit promptlates"),
@@ -55,6 +54,7 @@ pub(super) const MAIN: &[(&str, &str)] = &[
 /// promptpad's commands during a chat.
 pub(super) const CHAT: &[(&str, &str)] = &[
     ("clear", "clear the screen and start a fresh conversation"),
+    ("tasks", "this project's tasks (F4); /tasks [ ] Add a login page adds one"),
     ("subagents", "pick a subagent for the agent to use"),
     ("access", "what the agent may do: read, edits or full"),
     ("help", "list these commands"),
@@ -153,6 +153,11 @@ pub(super) fn split(text: &str) -> Option<(String, String)> {
     let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     if name.is_empty() || name.contains('/') { return None; }
     Some((name.to_lowercase(), args.trim().to_string()))
+}
+
+/// The text as one of promptpad's own commands from `list`, with its args.
+pub(super) fn own(list: &[(&str, &str)], text: &str) -> Option<(String, String)> {
+    split(text).filter(|(n, _)| list.iter().any(|(x, _)| x == n))
 }
 
 const SHOW: usize = 7;
@@ -323,6 +328,15 @@ mod tests {
         let ed = Editor::new("/");
         let rows = menu.rows(&ed, 100).join("\n");
         assert!(rows.contains("✦ promptpad") && rows.contains("● Claude Code"), "{rows}");
+    }
+
+    #[test]
+    fn tasks_is_a_chat_command() {
+        // /tasks is run by the chat; anywhere else it would go to the agent as a message.
+        assert_eq!(own(CHAT, "/tasks [ ] Add a login page"), Some(("tasks".into(), "[ ] Add a login page".into())));
+        assert_eq!(own(CHAT, "/tasks"), Some(("tasks".into(), String::new())));
+        assert!(ours(CHAT).iter().any(|c| c.name == "tasks"), "shown in the chat's / menu");
+        assert!(own(MAIN, "/tasks").is_none(), "the main editor has no task list to open");
     }
 }
 

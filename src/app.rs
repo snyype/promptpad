@@ -428,7 +428,10 @@ impl App {
         // This project's tasks: worked through in the chat (F4 there).
         let key = crate::tasks::key(self.project.as_deref(), &self.work_dir(self.project.as_deref()));
         let (d, n) = crate::tasks::count(&crate::tasks::load(&key));
-        let right = if n > 0 { format!("{}   {right}", if d == n { green(&format!("☑ {d}/{n} tasks done")) } else { cyan(&format!("☑ {d}/{n} tasks done")) }) } else { right };
+        let chip = crate::tasks::label(d, n);
+        // Short of room, the task count goes first, so the project stays.
+        let with = format!("{}   {right}", if n > 0 && d == n { green(&chip) } else { cyan(&chip) });
+        let right = if 12 + vlen(&title) + vlen(&with) + 1 <= term::size().0 { with } else { right };
         const HINTS: Hints = &[("^S", "send"), ("/", "commands"), ("^P", "project"), ("^T", "promptlates"), ("^G", "agents"), ("^R", "sessions"), ("^O", "settings"), ("^B", "bullet"), ("^L", "1."), ("^X", "[ ]"), ("Tab", "indent"), ("^Z", "undo"), ("F1", "help"), ("^Q", "quit")];
         let mut sc = render_editor(&mut self.ed, &st, &title, &right, HINTS, "Write your prompt. Enter only adds a new line. Nothing is sent until you press Ctrl+S. Type / for commands.", vec![]);
         // The command list: for the / menu, the highlighting and the cards.

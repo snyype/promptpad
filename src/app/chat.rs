@@ -883,11 +883,15 @@ impl Chat {
         let subs_note = if !side && running > 0 { magenta(&format!("◆ {running} subagent{} running   ", if running == 1 { "" } else { "s" })) } else { String::new() };
         let shells_note = if shells > 0 { cyan(&format!("❯ {shells} shell{} running (click) ", if shells == 1 { "" } else { "s" })) } else { String::new() };
         let (td, tn) = self.tk.count();
-        let tasks_note = if tn > 0 || tside {
-            let s = format!("☑ {}   ", self.tk.summary());
+        // Always shown, so the task list can be found (and clicked) before it has any.
+        let mut tasks_note = {
+            let s = format!("{}   ", self.tk.summary());
             if tn > 0 && td == tn { green(&s) } else { cyan(&s) }
-        } else { String::new() };
-        let right = format!("{tasks_note}{shells_note}{subs_note}{acc}   {state}");
+        };
+        let rest = format!("{shells_note}{subs_note}{acc}   {state}");
+        // Short of room, the task count goes first, so the rest of the right side stays.
+        if 12 + vlen(&title) + vlen(&tasks_note) + vlen(&rest) + 1 > ww { tasks_note.clear(); }
+        let right = format!("{tasks_note}{rest}");
         // Where the task count is drawn, for clicks: the right side ends at the last column.
         let at = ww.saturating_sub(vlen(&right));
         // A narrow header drops its right side (" promptpad " and a space come before the title).
@@ -1637,7 +1641,7 @@ impl App {
                             if c.blocked { c.send(RETRY.into()); } else { c.say("Write a message first.", true); }
                         } else {
                             let text = c.ed.text();
-                            if let Some((name, args)) = slash::split(&text).filter(|(n, _)| slash::CHAT.iter().any(|(x, _)| x == n)) {
+                            if let Some((name, args)) = slash::own(slash::CHAT, &text) {
                                 c.ed.set_text("");
                                 if self.chat_command(&mut c, &name, &args)? { break 'chat; }
                                 continue;
@@ -2119,6 +2123,18 @@ mod tests {
         assert_eq!(crate::input::map_for_test(ev).map(|k| k.k), Some(K::Drag(9, 7)));
         let ev = Event::Mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 9, row: 7, modifiers: KeyModifiers::NONE });
         assert_eq!(crate::input::map_for_test(ev).map(|k| k.k), Some(K::Release(9, 7)));
+    }
+
+    #[test]
+    fn task_count_shows_with_no_tasks() {
+        // The chip is how the task list is found, so it is there before the first task.
+        let mut c = chat();
+        let sc = c.render();
+        assert!(strip(&sc.rows[0]).contains("☑ 0 tasks"), "{}", strip(&sc.rows[0]));
+        let (a, b) = c.tk.chip;
+        assert!(b > a, "clickable");
+        c.click_at(a + 1, 0);
+        assert!(c.tk.open && c.tk.focus);
     }
 
     #[test]
