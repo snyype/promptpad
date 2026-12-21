@@ -2,6 +2,11 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.5.0] - 2026-12-21
+
+### Added
+- Tables in replies are now drawn as real tables inside promptpad, with box lines, a bold header row and columns lined up, instead of raw `| a | b |` text. Right and centered columns follow the table's `:--`/`--:` markers, `**bold**` and `` `code` `` in cells are styled, and a table wider than the window wraps its cells to fit.
+
 ## [1.4.2] - 2026-12-21
 
 ### Added

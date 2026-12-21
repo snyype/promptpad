@@ -366,7 +366,18 @@ impl Chat {
                 }
                 Entry::Reply { text, .. } => {
                     let mut code = false;
-                    for raw in text.trim_end().split('\n') {
+                    let lines: Vec<&str> = text.trim_end().split('\n').collect();
+                    let mut i = 0;
+                    while i < lines.len() {
+                        let raw = lines[i];
+                        if !code {
+                            if let Some((rows, used)) = table::at(&lines[i..], w - 2) {
+                                out.extend(rows.into_iter().map(|r| format!("  {r}")));
+                                i += used;
+                                continue;
+                            }
+                        }
+                        i += 1;
                         let fence = raw.trim_start().starts_with("```");
                         for l in wrap_plain(raw, w - 2) {
                             let styled = if fence || code { gray(&l) }

@@ -16,6 +16,7 @@ mod chat;
 mod settings;
 mod more;
 mod slash;
+mod table;
 use more::Nav;
 use std::collections::HashMap;
 use std::io::{self, Write};
