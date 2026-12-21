@@ -28,6 +28,8 @@ struct Tool {
     started: Instant,
     /// How long it ran, once it has finished.
     took: Option<Duration>,
+    /// Where a background shell writes its output, as Claude reports it.
+    out_file: Option<String>,
 }
 
 impl Tool {
@@ -36,6 +38,16 @@ impl Tool {
         self.now.clear();
         if self.took.is_none() { self.took = Some(self.started.elapsed()); }
     }
+}
+
+/// A message written while the agent works.
+struct Queued {
+    /// As typed: what comes back to the box on Esc.
+    typed: String,
+    /// What goes to the agent (commands and skills expanded).
+    sent: String,
+    /// Handed to Claude while it works; it shows in the conversation once Claude reads it.
+    delivered: bool,
 }
 
 /// Something in the transcript that opens and closes: a group of tool calls
@@ -80,9 +92,13 @@ struct Chat {
     open_groups: HashSet<String>,
     /// Screen rows a click opens or closes, from the last draw.
     hits: Vec<(usize, Target)>,
-    /// Messages written while the agent works, sent together when it finishes:
-    /// (as typed, as sent).
-    queue: Vec<(String, String)>,
+    /// Messages written while the agent works, oldest first.
+    queue: Vec<Queued>,
+    /// The message the current run started with, until Claude echoes it.
+    opening: Option<String>,
+    /// The background shell being watched full screen (its tool id), and how far up it is scrolled.
+    view: Option<String>,
+    view_up: usize,
     /// Text being selected with the mouse: where the drag started and where it
     /// is now, as (column, row). Kept, highlighted, after the button is let go.
     drag: Option<((usize, usize), (usize, usize))>,
@@ -121,6 +137,7 @@ impl Chat {
         self.thinking = false;
         self.turn_start = Instant::now();
         let session = if session::keeps_session(&self.agent) { self.session.clone() } else { None };
+        self.opening = Some(text.clone());
         match Run::start(&self.agent, &text, self.access, session.as_deref(), Path::new(&self.dir)) {
             Ok(r) => self.run = Some(r),
             Err(e) => self.entries.push(Entry::Error(e.to_string())),
@@ -261,9 +278,99 @@ impl Chat {
         self.follow = true;
     }
 
+    /// Background shells, newest first, running ones before finished ones.
+    fn shells(&self) -> Vec<&Tool> {
+        let mut v: Vec<&Tool> = self.entries.iter().rev().filter_map(|e| match e { Entry::Tool(t) if t.kind == Kind::Shell && t.background => Some(t), _ => None }).collect();
+        v.sort_by_key(|t| !matches!(t.state, ToolState::Running));
+        v
+    }
+
+    /// Watch a background shell full screen: `id`, or the first running one.
+    fn watch(&mut self, id: Option<String>) -> bool {
+        let id = id.or_else(|| self.shells().first().map(|t| t.id.clone()));
+        if id.is_none() { return false; }
+        self.view = id;
+        self.view_up = 0;
+        true
+    }
+
+    /// The shell viewer: the command, its state, and its output as it is written.
+    fn render_view(&mut self, ww: usize, h: usize) -> Option<Screen> {
+        let id = self.view.clone()?;
+        let spin = SPIN[(self.turn_start.elapsed().as_millis() / 100) as usize % SPIN.len()];
+        let shells = self.shells();
+        let Some(t) = shells.iter().find(|t| t.id == id) else { self.view = None; return None };
+        let pos = shells.iter().position(|x| x.id == id).unwrap_or(0);
+        let elapsed = took(t.took.unwrap_or_else(|| t.started.elapsed()));
+        let state = match &t.state {
+            ToolState::Running => yellow(&format!("{spin} running {elapsed}")),
+            ToolState::Ok(_) => format!("{} {}", green("✓ done"), gray(&format!("in {elapsed}"))),
+            ToolState::Failed(n) => red(&format!("✗ {n}")),
+            ToolState::Denied => yellow("⊘ blocked"),
+            ToolState::Stopped => gray("■ stopped"),
+        };
+        let which = if shells.len() > 1 { gray(&format!("shell {} of {}   ", pos + 1, shells.len())) } else { String::new() };
+        let cmd = t.input.lines().next().unwrap_or(&t.label).to_string();
+        let mut rows = vec![header(&format!("{} {}", cyan("❯"), bold(&cmd)), &format!("{which}{state}"), ww), rule(ww)];
+        let lines = match &t.out_file {
+            Some(f) => shell_output(f).unwrap_or_else(|| vec![gray("(no output yet)")]),
+            None => t.output.lines().map(String::from).collect(),
+        };
+        let (running, n, file) = (matches!(t.state, ToolState::Running), shells.len(), t.out_file.clone());
+        let lines: Vec<String> = lines.iter().flat_map(|l| wrap_plain(l, ww.saturating_sub(2))).collect();
+        let room = h.saturating_sub(4).max(1);
+        let max_up = lines.len().saturating_sub(room);
+        self.view_up = self.view_up.min(max_up);
+        let end = lines.len() - self.view_up;
+        for l in &lines[end.saturating_sub(room)..end] { rows.push(format!("  {l}")); }
+        if lines.is_empty() { rows.push(gray("  (no output yet)")); }
+        rows.resize(h.saturating_sub(2), String::new());
+        let right = if self.view_up > 0 { yellow(&format!("↓ {} more lines (End follows)", self.view_up)) }
+            else if running { gray("following the output") }
+            else { file.as_deref().map(|f| gray(&short_path(f, 50))).unwrap_or_default() };
+        let mut hints = vec![("Esc", "back to the chat"), ("wheel / PgUp", "scroll"), ("End", "follow")];
+        if n > 1 { hints.push(("←/→", "other shells")); }
+        rows.extend(footer(&None, ww, &hints, &right));
+        Some(Screen { rows, cursor: None })
+    }
+
+    /// Keys while watching a shell. True when the key was used.
+    fn view_key(&mut self, k: &Key) -> bool {
+        if self.view.is_none() { return false; }
+        let page = term::size().1.saturating_sub(6).max(3);
+        match k.k {
+            K::Esc | K::Enter | K::Char('q') => self.view = None,
+            K::F(3) => self.view = None,
+            K::Up | K::WheelUp => self.view_up += if k.k == K::WheelUp { 3 } else { 1 },
+            K::Down | K::WheelDown => self.view_up = self.view_up.saturating_sub(if k.k == K::WheelDown { 3 } else { 1 }),
+            K::PageUp => self.view_up += page,
+            K::PageDown => self.view_up = self.view_up.saturating_sub(page),
+            K::Home => self.view_up = usize::MAX / 2,
+            K::End => self.view_up = 0,
+            K::Left | K::Right => {
+                let ids: Vec<String> = self.shells().iter().map(|t| t.id.clone()).collect();
+                if let Some(p) = ids.iter().position(|i| Some(i) == self.view.as_ref()) {
+                    let n = ids.len();
+                    let next = if k.k == K::Right { (p + 1) % n } else { (p + n - 1) % n };
+                    self.view = Some(ids[next].clone());
+                    self.view_up = 0;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// A click on the transcript: open or close the tool call or group on that row.
     fn click(&mut self, row: usize) -> bool {
+        // The header's "1 shell running": watch it.
+        if row == 0 { return self.watch(None); }
         let Some(&(_, t)) = self.hits.iter().find(|h| h.0 == row) else { return false };
+        if let Target::Tool(i) = t {
+            if let Some(Entry::Tool(tool)) = self.entries.get(i) {
+                if tool.kind == Kind::Shell && tool.background { let id = tool.id.clone(); self.sel = Some(t); return self.watch(Some(id)); }
+            }
+        }
         self.sel = Some(t);
         self.toggle(None);
         // Leave the view where it is: the user is pointing at it.
@@ -320,7 +427,7 @@ impl Chat {
                 self.thinking = false;
                 if self.tool_mut(&id).is_some() { return; }
                 let slot = parent.as_deref().and_then(|p| self.child_slot(p));
-                let e = Entry::Tool(Tool { id, label, kind, input, output: String::new(), state: ToolState::Running, parent, now: String::new(), open: false, background: false, started: Instant::now(), took: None });
+                let e = Entry::Tool(Tool { id, label, kind, input, output: String::new(), state: ToolState::Running, parent, now: String::new(), open: false, background: false, started: Instant::now(), took: None, out_file: None });
                 match slot {
                     Some(i) => {
                         self.entries.insert(i, e);
@@ -352,6 +459,7 @@ impl Chat {
                     let launched = output.starts_with("Async agent launched") || output.starts_with("Command running in background");
                     if ok && matches!(t.kind, Kind::Agent | Kind::Shell) && (t.background || launched) {
                         t.background = true;
+                        if t.out_file.is_none() { t.out_file = output_file(&output); }
                         if t.now.is_empty() { t.now = "working in the background".into(); }
                         if t.output.is_empty() { t.output = output; }
                         return;
@@ -367,6 +475,7 @@ impl Chat {
                 if let Some(t) = self.tool_mut(&id) { t.finish(ToolState::Denied); t.output = note; }
             }
             // With background subagents Claude reports the end twice; say it once.
+            Ev::Picked(t) => self.picked(&t),
             Ev::Done { .. } if self.got_done => {}
             Ev::Done { ok, note, cost } => {
                 self.got_done = true;
@@ -394,6 +503,10 @@ impl Chat {
         let mut evs = vec![];
         while let Ok(e) = run.rx.try_recv() { evs.push(e); }
         for e in evs { self.apply(e); }
+        // Messages that couldn't go yet: try again while Claude still listens.
+        if let Some(run) = self.run.as_ref() {
+            for q in self.queue.iter_mut().filter(|q| !q.delivered) { q.delivered = run.say(&q.sent); }
+        }
         if !self.eof { return; }
         let Some(code) = self.run.as_mut().and_then(|r| r.exit_code()) else { return };
         // Give the stderr reader a moment to finish, then collect it.
@@ -416,19 +529,33 @@ impl Chat {
         if let Some(next) = self.take_queued() { self.send(next); }
     }
 
-    /// Queue a message while the agent works. `sent` is what goes to the agent
-    /// (commands and skills expanded), `typed` what comes back to the box on Esc.
+    /// A message written while the agent works. Claude gets it at once when it
+    /// can take it (it reads it at its next chance, even mid-turn); otherwise it
+    /// waits and goes as soon as the run ends.
     fn enqueue(&mut self, typed: String, sent: String) {
-        self.queue.push((typed, sent));
-        let n = self.queue.len();
+        let delivered = self.run.as_ref().is_some_and(|r| r.say(&sent));
+        self.queue.push(Queued { typed, sent, delivered });
         self.scroll_up = 0;
-        self.say(if n == 1 { "Queued. It's sent as soon as Claude finishes; Esc puts it back in the box.".to_string() } else { format!("Queued ({n} waiting). They go together when Claude finishes.") }, false);
+        self.say(if delivered { "Sent. Claude reads it at its next chance; Esc stops it and puts it back in the box." } else { "Queued. It's sent as soon as Claude finishes; Esc puts it back in the box." }, false);
     }
 
-    /// Everything queued, as one message.
+    /// Claude read a message sent while it worked: it joins the conversation here.
+    fn picked(&mut self, text: &str) {
+        if self.opening.as_deref() == Some(text) { self.opening = None; return; }
+        let at = self.queue.iter().position(|q| q.delivered && q.sent == text).or_else(|| self.queue.iter().position(|q| q.delivered));
+        let Some(i) = at else { return };
+        let q = self.queue.remove(i);
+        self.close_live();
+        self.entries.push(Entry::You(q.sent));
+        // An answer is coming, even when the last turn had ended.
+        self.got_done = false;
+        self.turn_start = Instant::now();
+    }
+
+    /// Everything Claude hasn't read, as one message for the next run.
     fn take_queued(&mut self) -> Option<String> {
         if self.queue.is_empty() { return None; }
-        Some(self.queue.drain(..).map(|(_, sent)| sent).collect::<Vec<_>>().join("\n\n"))
+        Some(self.queue.drain(..).map(|q| q.sent).collect::<Vec<_>>().join("\n\n"))
     }
 
     fn stop(&mut self) {
@@ -439,7 +566,7 @@ impl Chat {
         self.entries.push(Entry::Note("Stopped. Your next message continues the conversation.".into()));
         // Queued messages aren't sent after a stop: they go back in the box to send or change.
         if !self.queue.is_empty() {
-            let mut parts: Vec<String> = self.queue.drain(..).map(|(typed, _)| typed).collect();
+            let mut parts: Vec<String> = self.queue.drain(..).map(|q| q.typed).collect();
             if !self.ed.is_empty() { parts.push(self.ed.text()); }
             self.ed.set_text(&parts.join("\n\n"));
             self.say("Stopped. Your queued messages are back in the box.", false);
@@ -527,13 +654,15 @@ impl Chat {
         }
         if !self.queue.is_empty() {
             out.push(String::new());
-            for (typed, _) in &self.queue {
+            for q in &self.queue {
+                let typed = &q.typed;
                 let first = first_line(typed);
                 let more = typed.trim().lines().count().saturating_sub(1);
                 let more = if more > 0 { format!("  +{more} line{}", if more == 1 { "" } else { "s" }) } else { String::new() };
-                let room = w.saturating_sub(14 + more.chars().count()).max(8);
+                let tag = if q.delivered { "  · sent, Claude reads it next" } else { "  · queued" };
+                let room = w.saturating_sub(4 + tag.chars().count() + more.chars().count()).max(8);
                 let first = if first.chars().count() > room { format!("{}…", first.chars().take(room - 1).collect::<String>()) } else { first };
-                out.push(format!("{} {}{}{}", cyan("›"), first, gray(&more), gray("  · queued")));
+                out.push(format!("{} {}{}{}", cyan("›"), first, gray(&more), gray(tag)));
             }
         }
         (out, sel_lines, hits)
@@ -655,6 +784,7 @@ impl Chat {
     fn render(&mut self) -> Screen {
         let (w, h) = term::size();
         let ww = w.saturating_sub(1);
+        if let Some(sc) = self.render_view(ww, h) { return sc; }
         // The command list: for the / menu, the highlighting and the cards.
         let (agent, dir) = (self.agent.clone(), self.dir.clone());
         self.menu.load(format!("{}|{dir}|{}", agent.id, slash::cache_stamp(&agent)), || {
@@ -682,7 +812,7 @@ impl Chat {
         let tw = if side { ww - pw - 3 } else { ww };
         let running = self.subagents().iter().filter(|t| matches!(t.state, ToolState::Running)).count();
         let subs_note = if !side && running > 0 { magenta(&format!("◆ {running} subagent{} running   ", if running == 1 { "" } else { "s" })) } else { String::new() };
-        let shells_note = if shells > 0 { cyan(&format!("❯ {shells} shell{} running   ", if shells == 1 { "" } else { "s" })) } else { String::new() };
+        let shells_note = if shells > 0 { cyan(&format!("❯ {shells} shell{} running (click) ", if shells == 1 { "" } else { "s" })) } else { String::new() };
         let mut rows = vec![header(&title, &format!("{shells_note}{subs_note}{acc}   {state}"), ww), rule(ww)];
 
         // While Claude waits for an answer, its request takes the message box's place.
@@ -766,6 +896,8 @@ impl Chat {
             vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("click", "open / close"), ("drag", "copy"), ("Esc", "back to typing")]
         } else if self.panel && self.subagents().iter().any(|t| matches!(t.state, ToolState::Running)) && self.running() {
             vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), (("wheel / PgUp", "scroll")), ("^O", "access")]
+        } else if shells > 0 {
+            vec![("F3", "watch shell"), ("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^S", "queue")]
         } else if self.running() {
             vec![("Esc", "stop"), ("^↑", "tool calls"), (("wheel / PgUp", "scroll")), ("^O", "access"), ("^S", "queue")]
         } else {
@@ -1068,7 +1200,7 @@ fn tool_lines(t: &Tool, on: bool, w: usize, spin: char) -> Vec<String> {
     if t.input.trim().is_empty() { push(gray("(no input)")); }
     let failed = matches!(t.state, ToolState::Failed(_) | ToolState::Denied);
     match &t.state {
-        ToolState::Running if t.background && t.kind == Kind::Shell => push(gray(&format!("{spin} running in the background; promptpad shows the end when it finishes"))),
+        ToolState::Running if t.background && t.kind == Kind::Shell => push(gray(&format!("{spin} running in the background: click it, or F3, to watch its output"))),
         ToolState::Running if t.background => push(gray(&format!("{spin} working in the background; its tool calls show below"))),
         ToolState::Running => push(gray(&format!("{spin} waiting for the result…"))),
         ToolState::Stopped if t.output.trim().is_empty() => push(gray("── stopped before it finished")),
@@ -1102,6 +1234,33 @@ fn strip_dir(label: &str, dir: &str) -> String {
             _ => { out.push_str(rest); return out; }
         }
     }
+}
+
+/// The file a background shell writes to, from Claude's "Output is being written to: <path>".
+fn output_file(result: &str) -> Option<String> {
+    let rest = result.split("Output is being written to:").nth(1)?;
+    // "…/tasks/b1.output. You will be notified when it completes." The path has
+    // no spaces (Claude makes it from ids); the full stop after it ends the sentence.
+    let path = rest.split_whitespace().next()?;
+    let path = path.strip_suffix('.').filter(|_| !Path::new(path).exists()).unwrap_or(path);
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The end of a shell's output file, as lines: escape codes removed, and a
+/// line redrawn with carriage returns (a progress bar) shown as it ended.
+fn shell_output(path: &str) -> Option<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 256 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len > TAIL { f.seek(SeekFrom::Start(len - TAIL)).ok()?; }
+    let mut buf = vec![];
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.split('\n').map(|l| strip(l.trim_end_matches('\r').rsplit('\r').next().unwrap_or("")).replace('\t', "    ")).collect();
+    if len > TAIL && !lines.is_empty() { lines.remove(0); }
+    while lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
+    Some(lines)
 }
 
 /// The selection from `a` to `b` (either order), as (column, row) pairs, in reading order.
@@ -1220,7 +1379,7 @@ impl App {
             agent, dir, place,
             session: None, run: None, eof: false, got_done: false, thinking: false, blocked: false,
             turn_start: Instant::now(), entries: vec![], stderr: vec![], ed: Editor::new(""),
-            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
+            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
             rec: Some(rec),
         }
     }
@@ -1289,6 +1448,11 @@ impl App {
                     };
                     continue;
                 }
+                // Watching a shell: its keys come first.
+                if c.view.is_some() && !k.is_ctrl('q') {
+                    if !matches!(k.k, K::Click(..) | K::Drag(..) | K::Release(..)) { c.view_key(&k); }
+                    continue;
+                }
                 // The mouse: drag to select text (copied when let go), click a tool call or group to open or close it.
                 match k.k {
                     K::Click(x, y) => { c.drag = Some(((x as usize, y as usize), (x as usize, y as usize))); c.dragging = true; continue; }
@@ -1332,7 +1496,11 @@ impl App {
                 }
                 if c.sel.is_some() {
                     match k.k {
-                        K::Enter if !k.ctrl && !k.alt => { c.toggle(None); continue; }
+                        K::Enter if !k.ctrl && !k.alt => {
+                            let shell = match c.sel { Some(Target::Tool(i)) => match c.entries.get(i) { Some(Entry::Tool(t)) if t.kind == Kind::Shell && t.background => Some(t.id.clone()), _ => None }, _ => None };
+                            match shell { Some(id) => { c.watch(Some(id)); } None => c.toggle(None) }
+                            continue;
+                        }
                         K::Right if !k.ctrl => { c.toggle(Some(true)); continue; }
                         K::Left if !k.ctrl => { c.toggle(Some(false)); continue; }
                         K::Esc => { c.sel = None; continue; }
@@ -1388,6 +1556,7 @@ impl App {
                         }
                         term::mouse(true);
                     }
+                    K::F(3) => { if !c.watch(None) { c.say("No background shells in this chat.", false); } }
                     K::F(2) => {
                         c.panel = !c.panel;
                         c.say(if c.panel { "Subagents panel on (F2 hides it)." } else { "Subagents panel hidden (F2 shows it)." }, false);
@@ -1418,7 +1587,7 @@ mod tests {
             id: "t1".into(), label: "Edit src/a.rs".into(), kind: Kind::Edit,
             input: "src/a.rs\n- let x = 1;\n+ let x = 2;".into(),
             output: (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"),
-            state, parent: None, now: String::new(), open, background: false, started: Instant::now(), took: None,
+            state, parent: None, now: String::new(), open, background: false, started: Instant::now(), took: None, out_file: None,
         }
     }
 
@@ -1428,7 +1597,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
+            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], queue: vec![], opening: None, view: None, view_up: 0, drag: None, dragging: false, screen: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
         }
     }
 
@@ -1765,9 +1934,27 @@ mod tests {
         c.enqueue("fix the test".into(), "fix the test".into());
         c.enqueue("/dataviz chart it".into(), "<expanded skill> chart it".into());
         let text = strip(&c.transcript(80).0.join("\n"));
-        assert!(text.contains("› fix the test  · queued") && text.contains("› /dataviz chart it  · queued"), "{text}");
+        assert!(text.contains("› fix the test  · queued") && text.contains("› /dataviz chart it  · queued"), "no run to take them yet: {text}");
         assert_eq!(c.take_queued().as_deref(), Some("fix the test\n\n<expanded skill> chart it"), "sent as expanded, in order");
         assert!(c.queue.is_empty());
+    }
+
+    #[test]
+    fn a_read_message_joins_the_conversation() {
+        let mut c = chat();
+        c.got_done = true;
+        c.queue.push(Queued { typed: "/x go".into(), sent: "expanded go".into(), delivered: true });
+        c.queue.push(Queued { typed: "later".into(), sent: "later".into(), delivered: false });
+        assert!(strip(&c.transcript(80).0.join("\n")).contains("› /x go  · sent, Claude reads it next"));
+        c.opening = Some("the opening prompt".into());
+        c.apply(Ev::Picked("the opening prompt".into()));
+        assert_eq!(c.queue.len(), 2, "the run's own prompt echoes first: not a queued message");
+        c.apply(Ev::Picked("echoed a little differently".into()));
+        assert_eq!(c.queue.len(), 1, "an echo matching nothing sent takes the oldest sent one");
+        assert!(matches!(c.entries.last(), Some(Entry::You(t)) if t == "expanded go"));
+        assert!(!c.got_done, "Claude answers it next");
+        c.apply(Ev::Picked("unknown".into()));
+        assert_eq!(c.queue.len(), 1, "messages not yet handed over stay queued");
     }
 
     #[test]
@@ -1790,6 +1977,27 @@ mod tests {
         highlight(&mut shown, (2, 0), (6, 0));
         assert_eq!(shown[0], "  \x1b[7mhello\x1b[27m world   ");
         assert_eq!(shown[1], rows[1], "rows outside are untouched");
+    }
+
+    #[test]
+    fn watching_a_background_shell() {
+        let dir = std::env::temp_dir().join(format!("pp-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("b1.output");
+        std::fs::write(&file, "compiling\n\x1b[32mok\x1b[0m\n10%\r50%\r100%\n").unwrap();
+        let mut c = chat();
+        c.apply(Ev::Tool { id: "sh".into(), label: "$ npm run dev".into(), kind: Kind::Shell, input: "npm run dev".into(), parent: None });
+        c.apply(Ev::ToolDone { id: "sh".into(), ok: true, note: String::new(), output: format!("Command running in background with ID: b1. Output is being written to: {}. You will be notified when it completes. To check interim output, use Read on that file path.", file.display()) });
+        assert!(c.click(0), "the header's shell count opens it");
+        let rows: Vec<String> = c.render().rows.iter().map(|r| strip(r)).collect();
+        assert!(rows[0].contains("❯ npm run dev") && rows[0].contains("running"), "{}", rows[0]);
+        let body = rows.join("\n");
+        assert!(body.contains("  compiling\n  ok\n  100%"), "output as it was left: {body}");
+        assert!(c.view_key(&Key::new(K::Esc)));
+        assert!(c.view.is_none(), "Esc goes back to the chat");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(output_file("Command running in background with ID: x. Output is being written to: /tmp/a/x.output. You will be notified when it completes."), Some("/tmp/a/x.output".into()));
+        assert_eq!(output_file("no file"), None);
     }
 
     #[test]

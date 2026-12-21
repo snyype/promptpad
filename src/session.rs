@@ -87,14 +87,13 @@ pub fn build_args(a: &Agent, prompt: &str, access: Access, session: Option<&str>
             // Messages go both ways on stdin and stdout, so Claude can ask promptpad for
             // approval and ask the user its questions instead of refusing.
             let mut v = s(&["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-                "--permission-prompt-tool", "stdio", "--permission-mode", mode]);
+                "--replay-user-messages", "--permission-prompt-tool", "stdio", "--permission-mode", mode]);
             // Full access: Claude skips every permission check, as the user chose in promptpad.
             if access == Access::Full && !v.iter().any(|x| x == "--dangerously-skip-permissions") { v.push("--dangerously-skip-permissions".into()); }
             v.extend(extra_flags(a, &["-p", "--print"]));
             if let Some(id) = session { v.extend(s(&["--resume", id])); }
             let hello = serde_json::json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize", "hooks": null } });
-            let message = serde_json::json!({ "type": "user", "message": { "role": "user", "content": prompt }, "parent_tool_use_id": null, "session_id": "default" });
-            (v, Some(format!("{hello}\n{message}\n")))
+            (v, Some(format!("{hello}\n{}", user_message(prompt))))
         }
         Flavor::Codex => {
             let sandbox = match access { Access::ReadOnly => "read-only", Access::Edits => "workspace-write", Access::Full => "danger-full-access" };
@@ -135,6 +134,8 @@ pub enum Ev {
     /// A tool call finished: a short note and its full output.
     ToolDone { id: String, ok: bool, note: String, output: String },
     Denied { id: String, note: String },
+    /// Claude read a message sent while it worked (its echo of the message).
+    Picked(String),
     /// The turn ended.
     Done { ok: bool, note: Option<String>, cost: Option<f64> },
     /// A line from an agent without structured output.
@@ -459,6 +460,14 @@ pub fn parse_claude(line: &str) -> Vec<Ev> {
                 }
             }
         }
+        // The echo of a message from stdin, sent back as Claude reads it (--replay-user-messages).
+        "user" if j.get("isReplay").and_then(Value::as_bool) == Some(true) => {
+            let c = &j["message"]["content"];
+            let text = c.as_str().map(String::from).unwrap_or_else(|| {
+                c.as_array().into_iter().flatten().filter(|b| str_of(b, "type") == "text").map(|b| str_of(b, "text")).collect::<Vec<_>>().join("\n")
+            });
+            if !text.is_empty() { out.push(Ev::Picked(text)); }
+        }
         "user" => {
             for c in j["message"]["content"].as_array().into_iter().flatten() {
                 if str_of(c, "type") != "tool_result" { continue; }
@@ -642,6 +651,15 @@ pub struct Run {
     pub rx: Receiver<Ev>,
     /// Claude's stdin, open while it may still ask something.
     stdin: Arc<Mutex<Option<ChildStdin>>>,
+    /// Decides when stdin closes. Shared with the reader, and locked together
+    /// with stdin, so a message is never written to a stdin about to close.
+    gate: Arc<Mutex<Gate>>,
+}
+
+/// A user message as Claude reads it from stdin.
+fn user_message(text: &str) -> String {
+    let m = serde_json::json!({ "type": "user", "message": { "role": "user", "content": text }, "parent_tool_use_id": null, "session_id": "default" });
+    format!("{m}\n")
 }
 
 /// The answer to an approval or a question, as Claude expects it.
@@ -672,6 +690,8 @@ impl Run {
         let mut child = c.spawn()?;
         let (tx, rx) = mpsc::channel();
         let stdin: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
+        let gate = Arc::new(Mutex::new(Gate { first: Some(prompt.to_string()), ..Gate::default() }));
+        let log = RunLog::start();
         if let (Some(text), Some(mut s)) = (stdin_text, child.stdin.take()) {
             let _ = s.write_all(text.as_bytes());
             let _ = s.flush();
@@ -681,10 +701,12 @@ impl Run {
         if let Some(out) = child.stdout.take() {
             let tx: Sender<Ev> = tx.clone();
             let input = stdin.clone();
+            let gate = gate.clone();
+            let log = log.clone();
             thread::spawn(move || {
-                let mut gate = Gate::default();
                 for line in BufReader::new(out).lines() {
                     let Ok(line) = line else { break };
+                    log.line("out", &line);
                     let evs = match fl {
                         Flavor::Claude => parse_claude(&line),
                         Flavor::Codex => parse_codex(&line),
@@ -705,10 +727,11 @@ impl Run {
                             e => e,
                         };
                         // The turn is over and no background subagent still needs answers: closing stdin lets Claude exit.
-                        if gate.close_after(&e) { if let Ok(mut g) = input.lock() { *g = None; } }
+                        if let (Ok(mut g), Ok(mut gt)) = (input.lock(), gate.lock()) { if gt.close_after(&e) { *g = None; } }
                         if tx.send(e).is_err() { return; }
                     }
                 }
+                log.line("out", "<end of output>");
                 let _ = tx.send(Ev::Eof);
             });
         }
@@ -716,11 +739,23 @@ impl Run {
             thread::spawn(move || {
                 for line in BufReader::new(err).lines() {
                     let Ok(line) = line else { break };
+                    log.line("err", &line);
                     if !line.trim().is_empty() && tx.send(Ev::Stderr(line)).is_err() { return; }
                 }
             });
         }
-        Ok(Run { child, rx, stdin })
+        Ok(Run { child, rx, stdin, gate })
+    }
+
+    /// Hand Claude another message while it works. It reads it at its next
+    /// chance, mid-turn or after, and echoes it back (Ev::Picked) when it does.
+    /// False when stdin has closed: the message waits for the next run.
+    pub fn say(&self, text: &str) -> bool {
+        let (Ok(mut g), Ok(mut gt)) = (self.stdin.lock(), self.gate.lock()) else { return false };
+        let Some(s) = g.as_mut() else { return false };
+        if s.write_all(user_message(text).as_bytes()).and_then(|_| s.flush()).is_err() { return false; }
+        gt.unread.push(text.to_string());
+        true
     }
 
     /// Let a tool call go ahead. `always` also adds the rules Claude suggested,
@@ -794,18 +829,46 @@ pub const SAVED_SAMPLE: &str = r#"{"type":"session-owner","accountUuid":"x","via
 /// for approval after the main turn ends; with stdin closed that request fails
 /// with "Tool permission request failed: AbortError: Stream closed". Claude
 /// sends another result once its background tasks finish, so stdin closes at
-/// the first result with nothing left running.
+/// the first result with nothing left running and no sent message unread.
 #[derive(Default)]
-struct Gate { running: std::collections::HashSet<String> }
+struct Gate {
+    running: std::collections::HashSet<String>,
+    /// The opening prompt, whose echo isn't one of the messages sent later.
+    first: Option<String>,
+    /// Messages sent while Claude worked that it hasn't echoed yet.
+    unread: Vec<String>,
+}
 
 impl Gate {
     fn close_after(&mut self, e: &Ev) -> bool {
         match e {
             Ev::Background { id } => { self.running.insert(id.clone()); false }
             Ev::TaskDone { id, .. } => { self.running.remove(id); false }
-            Ev::Done { .. } => self.running.is_empty(),
+            Ev::Picked(t) => {
+                if self.first.as_deref() == Some(t.as_str()) { self.first = None; }
+                else if let Some(i) = self.unread.iter().position(|u| u == t) { self.unread.remove(i); }
+                else if !self.unread.is_empty() { self.unread.remove(0); }
+                false
+            }
+            Ev::Done { .. } => self.running.is_empty() && self.unread.is_empty(),
             _ => false,
         }
+    }
+}
+
+/// The raw output of the latest run, with the time each line came, in
+/// ~/.promptpad/last-run.log: what to look at when a chat seems stuck.
+#[derive(Clone)]
+struct RunLog { file: Option<Arc<Mutex<std::fs::File>>>, start: std::time::Instant }
+
+impl RunLog {
+    fn start() -> RunLog {
+        let path = crate::store::paths().root.join("last-run.log");
+        RunLog { file: std::fs::File::create(path).ok().map(|f| Arc::new(Mutex::new(f))), start: std::time::Instant::now() }
+    }
+    fn line(&self, stream: &str, text: &str) {
+        let Some(f) = &self.file else { return };
+        if let Ok(mut f) = f.lock() { let _ = writeln!(f, "{:>8.1}s {stream} {text}", self.start.elapsed().as_secs_f32()); }
     }
 }
 
@@ -858,6 +921,8 @@ mod tests {
         let done = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.11,"session_id":"9f37e87f","num_turns":2}"#;
         assert_eq!(parse_claude(done), vec![Ev::Done { ok: true, note: None, cost: Some(0.11) }]);
         assert!(parse_claude("not json").is_empty());
+        let echo = r#"{"type":"user","message":{"role":"user","content":"also say hello"},"parent_tool_use_id":null,"session_id":"s","isReplay":true}"#;
+        assert_eq!(parse_claude(echo), vec![Ev::Picked("also say hello".into())], "--replay-user-messages: Claude read it");
     }
 
     // Shapes captured from Claude Code running a subagent.
@@ -940,6 +1005,12 @@ mod tests {
         assert!(!g.close_after(&done), "a subagent may still ask for approval");
         assert!(!g.close_after(&Ev::TaskDone { id: "A".into(), ok: true, note: String::new(), output: String::new() }));
         assert!(g.close_after(&done), "the result after the task finishes closes it");
+        let mut g = Gate { first: Some("go".into()), ..Gate::default() };
+        g.unread.push("and this".into());
+        assert!(!g.close_after(&Ev::Picked("go".into())), "the opening prompt's echo");
+        assert!(!g.close_after(&done), "a sent message is still unread: Claude reads it next");
+        assert!(!g.close_after(&Ev::Picked("and this".into())));
+        assert!(g.close_after(&done), "read and answered");
         let shell = parse_claude(r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"sh","type":"tool_result","content":"Command running in background with ID: b1."}]}}"#);
         assert_eq!(shell[0], Ev::Background { id: "sh".into() }, "a background shell keeps stdin open too");
     }

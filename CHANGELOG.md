@@ -2,6 +2,15 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.8.0] - 2026-12-21
+
+### Added
+- **Watch a background shell.** Click a shell Claude runs in the background, click "1 shell running (click)" in the header, or press F3. Its output fills the screen and updates as it is written. Scroll with the wheel or PgUp, press End to follow again, use ←/→ to switch between shells, and press Esc to go back to the chat.
+- promptpad keeps the raw output of the latest chat run, with the time of each line, in `~/.promptpad/last-run.log`. If a chat ever seems stuck, that file shows what Claude was doing.
+
+### Changed
+- **Claude picks up messages you send while it works.** Ctrl+S while Claude is busy now hands the message straight to Claude instead of holding it until the run ends. Claude reads it at its next chance, even partway through its reply, or while it waits on a background shell or subagent. The message shows as "sent, Claude reads it next", then moves into the conversation at the point Claude read it. If Claude can't take it right then, it is sent as soon as the run ends, as before.
+
 ## [1.7.0] - 2026-12-21
 
 ### Added
