@@ -2,6 +2,15 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.6.0] - 2026-12-21
+
+### Added
+- **Click a tool call to open or close it.** Clicking works on single calls, on groups and on the calls inside an open group. Shift+drag still selects text.
+
+### Changed
+- Tool calls in a row now fold into one line, such as "▸ 5 tool calls  ❯ 2 commands · ≡ 1 read · ✎ 1 edit", instead of one line per command. It shows how long they took, or how many are running, failed or blocked. While Claude works, the call running now shows under it. Open the group with a click, or with Ctrl+↑ and Enter, to see each call.
+- Skills Claude uses on its own (★ Skill name) always stay on their own line, so you can see them without opening a group.
+
 ## [1.5.0] - 2026-12-21
 
 ### Added

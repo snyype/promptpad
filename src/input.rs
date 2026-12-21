@@ -1,6 +1,6 @@
 //! Keyboard input: crossterm events mapped to simple keys, with paste detection.
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use std::io;
 use std::time::Duration;
 
@@ -28,6 +28,8 @@ pub enum K {
     /// The mouse wheel (only where promptpad asks for mouse events: the chat).
     WheelUp,
     WheelDown,
+    /// A left click at (column, row), counted from 0 at the top left.
+    Click(u16, u16),
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +102,7 @@ fn map(ev: Event) -> Option<Key> {
         Event::Mouse(m) => match m.kind {
             MouseEventKind::ScrollUp => Some(Key::new(K::WheelUp)),
             MouseEventKind::ScrollDown => Some(Key::new(K::WheelDown)),
+            MouseEventKind::Down(MouseButton::Left) => Some(Key::new(K::Click(m.column, m.row))),
             _ => None,
         },
         _ => None,

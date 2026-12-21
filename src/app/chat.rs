@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::session::{self, Access, Ev, Kind, Run};
+use std::collections::HashSet;
 
 enum ToolState { Running, Ok(String), Failed(String), Denied, /** The agent ended or was stopped first. */ Stopped }
 
@@ -37,6 +38,15 @@ impl Tool {
     }
 }
 
+/// Something in the transcript that opens and closes: a group of tool calls
+/// (by its first entry) or one tool call. Both are indexes into entries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target { Group(usize), Tool(usize) }
+
+impl Target {
+    fn idx_mut(&mut self) -> &mut usize { match self { Target::Group(i) | Target::Tool(i) => i } }
+}
+
 enum Entry {
     You(String),
     Reply { text: String, live: bool },
@@ -64,8 +74,12 @@ struct Chat {
     sent: usize,
     status: Option<(String, bool, Instant)>,
     menu: slash::Menu,
-    /// The highlighted tool call (an index into entries), while choosing with Ctrl+↑/↓.
-    sel: Option<usize>,
+    /// The highlighted tool call or group, while choosing with Ctrl+↑/↓.
+    sel: Option<Target>,
+    /// Open groups of tool calls, by the id of their first call.
+    open_groups: HashSet<String>,
+    /// Screen rows a click opens or closes, from the last draw.
+    hits: Vec<(usize, Target)>,
     /// Scroll so the highlighted tool call shows, on the next draw.
     follow: bool,
     /// Requests from Claude waiting for the user, oldest first.
@@ -170,24 +184,82 @@ impl Chat {
         self.entries.iter_mut().rev().find_map(|e| match e { Entry::Tool(t) if t.id == id => Some(t), _ => None })
     }
 
-    /// The next tool call before (-1) or after (+1) the highlighted one.
+    /// Runs of tool calls drawn as one group: (first, end) entry ranges with
+    /// at least two top-level calls. A skill always stands on its own line,
+    /// so it never hides inside a group.
+    fn groups(&self) -> Vec<(usize, usize)> {
+        let groupable = |e: &Entry| matches!(e, Entry::Tool(t) if t.kind != Kind::Skill);
+        let mut out = vec![];
+        let mut i = 0;
+        while i < self.entries.len() {
+            if !groupable(&self.entries[i]) { i += 1; continue; }
+            let start = i;
+            while i < self.entries.len() && groupable(&self.entries[i]) { i += 1; }
+            let top = self.entries[start..i].iter().filter(|e| matches!(e, Entry::Tool(t) if t.parent.is_none())).count();
+            if top >= 2 { out.push((start, i)); }
+        }
+        out
+    }
+
+    fn group_open(&self, start: usize) -> bool {
+        matches!(self.entries.get(start), Some(Entry::Tool(t)) if self.open_groups.contains(&t.id))
+    }
+
+    /// What Ctrl+↑/↓ steps through, in transcript order: each group, the calls
+    /// of an open group, and calls outside groups.
+    fn targets(&self) -> Vec<Target> {
+        let groups = self.groups();
+        let mut out = vec![];
+        let mut i = 0;
+        while i < self.entries.len() {
+            if let Some(&(start, end)) = groups.iter().find(|g| g.0 == i) {
+                out.push(Target::Group(start));
+                if self.group_open(start) { out.extend((start..end).map(Target::Tool)); }
+                i = end;
+                continue;
+            }
+            if matches!(self.entries[i], Entry::Tool(_)) { out.push(Target::Tool(i)); }
+            i += 1;
+        }
+        out
+    }
+
+    /// The next tool call or group before (-1) or after (+1) the highlighted one.
     fn step_tool(&mut self, dir: i32) {
-        let tools: Vec<usize> = self.entries.iter().enumerate().filter(|(_, e)| matches!(e, Entry::Tool(_))).map(|(i, _)| i).collect();
-        if tools.is_empty() { self.say("No tool calls yet.", false); return; }
-        self.sel = match (self.sel, dir < 0) {
-            (None, true) => tools.last().copied(),
+        let all = self.targets();
+        if all.is_empty() { self.say("No tool calls yet.", false); return; }
+        let at = self.sel.and_then(|s| all.iter().position(|&t| t == s));
+        self.sel = match (at, dir < 0) {
+            (None, true) => all.last().copied(),
             (None, false) => None,
-            (Some(s), true) => tools.iter().rev().find(|&&i| i < s).copied().or(Some(s)),
-            (Some(s), false) => tools.iter().find(|&&i| i > s).copied(),
+            (Some(p), true) => Some(all[p.saturating_sub(1)]),
+            (Some(p), false) => all.get(p + 1).copied(),
         };
         self.follow = true;
     }
 
     fn toggle(&mut self, open: Option<bool>) {
-        if let Some(Entry::Tool(t)) = self.sel.and_then(|i| self.entries.get_mut(i)) {
-            t.open = open.unwrap_or(!t.open);
-            self.follow = true;
+        match self.sel {
+            Some(Target::Tool(i)) => if let Some(Entry::Tool(t)) = self.entries.get_mut(i) { t.open = open.unwrap_or(!t.open); },
+            Some(Target::Group(i)) => {
+                let Some(Entry::Tool(t)) = self.entries.get(i) else { return };
+                let id = t.id.clone();
+                let now = !self.open_groups.contains(&id);
+                if open.unwrap_or(now) { self.open_groups.insert(id); } else { self.open_groups.remove(&id); }
+            }
+            None => return,
         }
+        self.follow = true;
+    }
+
+    /// A click on the transcript: open or close the tool call or group on that row.
+    fn click(&mut self, row: usize) -> bool {
+        let Some(&(_, t)) = self.hits.iter().find(|h| h.0 == row) else { return false };
+        self.sel = Some(t);
+        self.toggle(None);
+        // Leave the view where it is: the user is pointing at it.
+        self.follow = false;
+        true
     }
 
     /// Where a subagent's next tool call goes: after its last one, or after it.
@@ -244,7 +316,7 @@ impl Chat {
                     Some(i) => {
                         self.entries.insert(i, e);
                         // Keep the highlight on the same call.
-                        if let Some(s) = self.sel.as_mut() { if *s >= i { *s += 1; } }
+                        if let Some(s) = self.sel.as_mut().map(|t| t.idx_mut()) { if *s >= i { *s += 1; } }
                     }
                     None => { self.close_live(); self.entries.push(e); }
                 }
@@ -342,17 +414,47 @@ impl Chat {
         self.entries.push(Entry::Note("Stopped. Your next message continues the conversation.".into()));
     }
 
-    /// The transcript lines, and the line range of the highlighted tool call.
-    fn transcript(&self, w: usize) -> (Vec<String>, Option<(usize, usize)>) {
+    /// The transcript lines, the line range of the highlighted tool call or
+    /// group, and the lines a click opens or closes.
+    fn transcript(&self, w: usize) -> (Vec<String>, Option<(usize, usize)>, Vec<(usize, Target)>) {
         let w = w.max(20);
         let mut out: Vec<String> = vec![];
         let mut sel_lines = None;
+        let mut hits = vec![];
         let mut prev_tool = false;
         let spin = SPIN[(self.turn_start.elapsed().as_millis() / 100) as usize % SPIN.len()];
-        for (idx, e) in self.entries.iter().enumerate() {
+        let groups = self.groups();
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let e = &self.entries[idx];
             let is_tool = matches!(e, Entry::Tool { .. });
             if !out.is_empty() && !(is_tool && prev_tool) { out.push(String::new()); }
             prev_tool = is_tool;
+            if let Some(&(start, end)) = groups.iter().find(|g| g.0 == idx) {
+                let on = self.sel == Some(Target::Group(start));
+                let open = self.group_open(start);
+                let first = out.len();
+                hits.push((first, Target::Group(start)));
+                out.extend(self.group_lines(start, end, on, open, w, spin));
+                if on { sel_lines = Some((first, out.len())); }
+                if open {
+                    for i in start..end {
+                        let Entry::Tool(t) = &self.entries[i] else { continue };
+                        let on = self.sel == Some(Target::Tool(i));
+                        let first = out.len();
+                        hits.push((first, Target::Tool(i)));
+                        let last = i + 1 == end;
+                        for (j, l) in tool_lines(t, on, w - 3, spin).into_iter().enumerate() {
+                            let b = match (j == 0, last) { (true, false) => gray("  ├"), (true, true) => gray("  └"), (false, false) => gray("  │"), (false, true) => "   ".into() };
+                            out.push(format!("{b}{l}"));
+                        }
+                        if on { sel_lines = Some((first, out.len())); }
+                    }
+                }
+                idx = end;
+                continue;
+            }
+            idx += 1;
             match e {
                 Entry::You(t) => {
                     let lines = wrap_plain(t.trim_end(), w - 2);
@@ -389,8 +491,10 @@ impl Chat {
                     }
                 }
                 Entry::Tool(t) => {
-                    let on = self.sel == Some(idx);
+                    let at = idx - 1;
+                    let on = self.sel == Some(Target::Tool(at));
                     let first = out.len();
+                    hits.push((first, Target::Tool(at)));
                     out.extend(tool_lines(t, on, w, spin));
                     if on { sel_lines = Some((first, out.len())); }
                 }
@@ -410,7 +514,54 @@ impl Chat {
                 out.push(gray(&format!("  {spin} {what}… {}  (Esc stops it)", took(self.turn_start.elapsed()))));
             }
         }
-        (out, sel_lines)
+        (out, sel_lines, hits)
+    }
+
+    /// A run of tool calls as one block: a header with what they were, then
+    /// (while closed) the call running right now.
+    fn group_lines(&self, start: usize, end: usize, on: bool, open: bool, w: usize, spin: char) -> Vec<String> {
+        let tools: Vec<&Tool> = self.entries[start..end].iter().filter_map(|e| match e { Entry::Tool(t) => Some(t), _ => None }).collect();
+        let top: Vec<&&Tool> = tools.iter().filter(|t| t.parent.is_none()).collect();
+        let lead = if on { cyan("▌") } else { " ".into() };
+        let arrow = if open { "▾" } else { "▸" };
+        let arrow = if on { cyan(arrow) } else { gray(arrow) };
+        let n = top.len();
+        let title = format!("{n} tool calls");
+        let title = if on { bold(&cyan(&title)) } else { bold(&title) };
+        // "❯ 3 commands · ≡ 2 reads", in the order they first ran.
+        let mut kinds: Vec<(Kind, usize)> = vec![];
+        for t in &top {
+            match kinds.iter_mut().find(|k| k.0 == t.kind) { Some(k) => k.1 += 1, None => kinds.push((t.kind, 1)) }
+        }
+        let summary = kinds.iter().map(|&(k, c)| format!("{} {c} {}", k.icon(), kind_noun(k, c))).collect::<Vec<_>>().join(" · ");
+
+        let running = tools.iter().filter(|t| matches!(t.state, ToolState::Running)).count();
+        let failed = tools.iter().filter(|t| matches!(t.state, ToolState::Failed(_))).count();
+        let blocked = tools.iter().filter(|t| matches!(t.state, ToolState::Denied)).count();
+        let begun = tools.iter().map(|t| t.started).min().unwrap_or_else(Instant::now);
+        let ended = tools.iter().map(|t| t.took.map_or_else(Instant::now, |d| t.started + d)).max().unwrap_or(begun);
+        let elapsed = took(ended.saturating_duration_since(begun));
+        let mut status = vec![];
+        if running > 0 { status.push(yellow(&format!("{spin} {running} running"))); }
+        if blocked > 0 { status.push(yellow(&format!("⊘ {blocked} blocked"))); }
+        if failed > 0 { status.push(red(&format!("✗ {failed} failed"))); }
+        if running == 0 && blocked + failed == 0 { status.push(format!("{} {}", gray(&elapsed), green("✓"))); }
+        let status = format!("{} ", status.join(gray(" · ").as_str()));
+
+        let head = format!("{lead} {arrow} {title}");
+        let room = w.saturating_sub(vlen(&head) + vlen(&status) + 4);
+        let summary = if summary.chars().count() > room { format!("{}…", summary.chars().take(room.saturating_sub(1)).collect::<String>()) } else { summary };
+        let summary = if room > 1 { format!("  {}", gray(&summary)) } else { String::new() };
+        let mut out = vec![join_lr(&format!("{head}{summary}"), &status, w, ' ')];
+        if !open {
+            // What it is doing now, so a closed group still shows progress.
+            if let Some(t) = tools.iter().rev().find(|t| matches!(t.state, ToolState::Running) && t.parent.is_none()) {
+                let mut line = tool_lines(t, false, w - 3, spin).swap_remove(0);
+                if t.open { line = line.replacen('▾', "▸", 1); }
+                out.push(format!("{}{line}", gray("  └")));
+            }
+        }
+        out
     }
 
     /// Subagents of this conversation: running ones first, then the most recent.
@@ -517,7 +668,7 @@ impl Chat {
         let asking = !ask_lines.is_empty();
         let eh = if asking { ask_lines.len().saturating_sub(1).clamp(1, (h / 2).max(1)) } else { self.ed.lines.len().clamp(2, (h / 4).max(2)) };
         let room = h.saturating_sub(5 + eh).max(1);
-        let (lines, sel_lines) = self.transcript(tw);
+        let (lines, sel_lines, hits) = self.transcript(tw);
         let max_up = lines.len().saturating_sub(room);
         self.scroll_up = self.scroll_up.min(max_up);
         if let (true, Some((a, b))) = (self.follow, sel_lines) {
@@ -532,6 +683,8 @@ impl Chat {
         let end = lines.len() - self.scroll_up;
         let start = end.saturating_sub(room);
         for l in &lines[start..end] { rows.push(l.clone()); }
+        // Transcript line i is drawn on screen row 2 + i - start.
+        self.hits = hits.into_iter().filter(|h| h.0 >= start && h.0 < end).map(|(l, t)| (2 + l - start, t)).collect();
         while rows.len() < 2 + room { rows.push(String::new()); }
         if side {
             // Beside the transcript only: the message box below keeps the full width.
@@ -588,7 +741,7 @@ impl Chat {
         let st = self.status.as_ref().filter(|s| s.2.elapsed() < Duration::from_secs(5)).map(|s| (s.0.clone(), s.1));
         let can_take = self.session.is_some() && session::takeover_args(&self.agent, "").is_some();
         let hints: Vec<(&str, &str)> = if self.sel.is_some() {
-            vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("Esc", "back to typing")]
+            vec![("Enter", "open / close"), ("→ ←", "open, close"), ("^↑ ^↓", "previous, next"), ("click", "open / close"), ("Esc", "back to typing")]
         } else if self.panel && self.subagents().iter().any(|t| matches!(t.state, ToolState::Running)) && self.running() {
             vec![("Esc", "stop"), ("^↑", "tool calls"), ("F2", "hide subagents"), (("wheel / PgUp", "scroll")), ("^O", "access")]
         } else if self.running() {
@@ -929,6 +1082,16 @@ fn strip_dir(label: &str, dir: &str) -> String {
     }
 }
 
+/// "command", "commands", "search", "searches" …
+fn kind_noun(k: Kind, n: usize) -> String {
+    let one = match k {
+        Kind::Read => "read", Kind::Edit => "edit", Kind::Shell => "command", Kind::Search => "search",
+        Kind::Web => "web call", Kind::Agent => "subagent", Kind::Skill => "skill", Kind::Todo => "todo update",
+        Kind::Ask => "question", Kind::Other => "other",
+    };
+    match (n, k) { (1, _) => one.into(), (_, Kind::Search) => "searches".into(), _ => format!("{one}s") }
+}
+
 fn took(d: Duration) -> String {
     let s = d.as_secs();
     if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) }
@@ -988,7 +1151,7 @@ impl App {
             agent, dir, place,
             session: None, run: None, eof: false, got_done: false, thinking: false, blocked: false,
             turn_start: Instant::now(), entries: vec![], stderr: vec![], ed: Editor::new(""),
-            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, follow: false, panel: true, asks: vec![], pick: Pick::default(),
+            scroll_up: 0, sent: 0, status: None, menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(),
             rec: Some(rec),
         }
     }
@@ -1053,6 +1216,11 @@ impl App {
                         n if n > 0 => c.scroll_up.saturating_add(n as usize),
                         n => c.scroll_up.saturating_sub(n.unsigned_abs()),
                     };
+                    continue;
+                }
+                // A click on a tool call or group opens or closes it.
+                if let K::Click(_, row) = k.k {
+                    c.click(row as usize);
                     continue;
                 }
                 // Claude is waiting: keys answer it (scrolling and quitting still work).
@@ -1169,7 +1337,7 @@ mod tests {
             dir: ".".into(), place: String::new(), access: Access::Edits, session: None, run: None,
             eof: false, got_done: false, thinking: false, blocked: false, turn_start: Instant::now(),
             entries: vec![], stderr: vec![], ed: Editor::new(""), scroll_up: 0, sent: 0, status: None,
-            menu: slash::Menu::default(), sel: None, follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
+            menu: slash::Menu::default(), sel: None, open_groups: HashSet::new(), hits: vec![], follow: false, panel: true, asks: vec![], pick: Pick::default(), rec: None,
         }
     }
 
@@ -1383,7 +1551,7 @@ mod tests {
         c.entries.push(Entry::You("old prompt".into()));
         c.apply(Ev::Text("old reply".into()));
         c.apply(Ev::Tool { id: "t".into(), label: "Read a.rs".into(), kind: Kind::Read, input: String::new(), parent: None });
-        c.sel = Some(2);
+        c.sel = Some(Target::Tool(2));
         c.scroll_up = 5;
         c.clear();
         assert_eq!(c.session, None, "the next message starts a new conversation");
@@ -1422,6 +1590,90 @@ mod tests {
         assert!(l.starts_with("    └ ▸ ✎"), "{l}");
         assert!(l.contains("⠋ running"), "{l}");
     }
+    fn run_tools(c: &mut Chat, tools: &[(&str, &str, Kind)]) {
+        for (id, label, kind) in tools {
+            c.apply(Ev::Tool { id: (*id).into(), label: (*label).into(), kind: *kind, input: String::new(), parent: None });
+            c.apply(Ev::ToolDone { id: (*id).into(), ok: true, note: String::new(), output: "x".into() });
+        }
+    }
+
+    #[test]
+    fn tool_runs_are_grouped() {
+        let mut c = chat();
+        c.entries.push(Entry::You("go".into()));
+        run_tools(&mut c, &[("b1", "npm test", Kind::Shell), ("r1", "Read a.rs", Kind::Read), ("b2", "npm run lint", Kind::Shell)]);
+        let lines: Vec<String> = c.transcript(80).0.iter().map(|l| strip(l)).collect();
+        let tool_rows: Vec<&String> = lines.iter().filter(|l| l.contains("tool calls") || l.contains("npm") || l.contains("Read a.rs")).collect();
+        assert_eq!(tool_rows.len(), 1, "closed, the run is one line: {lines:?}");
+        assert!(tool_rows[0].contains("▸ 3 tool calls") && tool_rows[0].contains("❯ 2 commands · ≡ 1 read") && tool_rows[0].trim_end().ends_with("✓"), "{}", tool_rows[0]);
+
+        c.sel = Some(Target::Group(1));
+        c.toggle(None);
+        let lines: Vec<String> = c.transcript(80).0.iter().map(|l| strip(l)).collect();
+        assert!(lines.iter().any(|l| l.contains("▾ 3 tool calls")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("  ├") && l.contains("npm test")));
+        assert!(lines.iter().any(|l| l.starts_with("  └") && l.contains("npm run lint")), "{lines:?}");
+        assert!(lines.iter().all(|l| vlen(l) <= 80));
+    }
+
+    #[test]
+    fn closed_group_shows_the_running_call() {
+        let mut c = chat();
+        run_tools(&mut c, &[("r1", "Read a.rs", Kind::Read)]);
+        c.apply(Ev::Tool { id: "b1".into(), label: "cargo build".into(), kind: Kind::Shell, input: String::new(), parent: None });
+        let lines: Vec<String> = c.transcript(80).0.iter().map(|l| strip(l)).collect();
+        assert!(lines[0].contains("2 tool calls") && lines[0].contains("1 running"), "{lines:?}");
+        assert!(lines[1].starts_with("  └") && lines[1].contains("cargo build"), "{lines:?}");
+    }
+
+    #[test]
+    fn skills_stay_visible_outside_groups() {
+        let mut c = chat();
+        run_tools(&mut c, &[("r1", "Read a.rs", Kind::Read), ("s1", "Skill dataviz", Kind::Skill), ("r2", "Read b.rs", Kind::Read)]);
+        assert!(c.groups().is_empty(), "a skill splits the run, leaving single calls");
+        let text = strip(&c.transcript(80).0.join("\n"));
+        assert!(text.contains("★ Skill dataviz"), "{text}");
+    }
+
+    #[test]
+    fn clicking_opens_and_closes() {
+        let mut c = chat();
+        run_tools(&mut c, &[("b1", "npm test", Kind::Shell), ("b2", "npm run lint", Kind::Shell)]);
+        let rows = c.render().rows;
+        let (row, t) = c.hits[0];
+        assert_eq!(t, Target::Group(0));
+        assert!(strip(&rows[row]).contains("2 tool calls"), "the hit is where the group is drawn");
+        assert!(c.click(row));
+        assert!(c.group_open(0));
+        c.render();
+        let (row, t) = *c.hits.iter().find(|h| h.1 == Target::Tool(1)).expect("its calls can be clicked");
+        assert!(c.click(row));
+        assert!(matches!(&c.entries[1], Entry::Tool(t) if t.open), "{t:?}");
+        assert!(!c.click(0), "the header row opens nothing");
+    }
+
+    #[test]
+    fn stepping_goes_through_groups_then_their_calls() {
+        let mut c = chat();
+        run_tools(&mut c, &[("b1", "npm test", Kind::Shell), ("b2", "npm run lint", Kind::Shell)]);
+        c.step_tool(-1);
+        assert_eq!(c.sel, Some(Target::Group(0)), "a closed group is one stop");
+        c.toggle(Some(true));
+        c.step_tool(1);
+        assert_eq!(c.sel, Some(Target::Tool(0)));
+        c.step_tool(1);
+        assert_eq!(c.sel, Some(Target::Tool(1)));
+        c.step_tool(1);
+        assert_eq!(c.sel, None);
+    }
+
+    #[test]
+    fn left_clicks_are_keys() {
+        use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let ev = Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 4, row: 7, modifiers: KeyModifiers::NONE });
+        assert_eq!(crate::input::map_for_test(ev).map(|k| k.k), Some(K::Click(4, 7)));
+    }
+
     #[test]
     fn paths_relative_to_project() {
         let dir = if cfg!(windows) { r"C:\Work\App" } else { "/work/app" };
