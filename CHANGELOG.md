@@ -2,6 +2,11 @@
 
 All notable changes to promptpad are listed here, newest first. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.9.1] - 2026-12-21
+
+### Fixed
+- `pp update` works again on 64-bit Linux. The 1.9.0 release was published without its x86_64 Linux build, so updating there stopped with "download failed: curl: (22) … error: 404". 1.9.1 includes that build again.
+
 ## [1.9.0] - 2026-12-21
 
 ### Added
